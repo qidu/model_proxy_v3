@@ -10,6 +10,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { extractAuthHeaders, transformAuthHeadersForUpstream, formatApiKeyForUpstream, parseDynamicRoute, isHostAllowed, getHandlerType, buildTargetUrl, buildUpstreamUrl, sanitizeUpstreamResponseHeaders, getSidecarForwardedHeaders } from './utils/routing.js';
 import { extractRawCredential } from './utils/auth-headers.js';
+import { hasBetaFeature, validateBetaFeatures } from './utils/beta-features.js';
 import { createErrorResponse, createEndpointErrorResponse, createResponsesErrorResponse, OverLimitError, ClaudeProxyError, ResponsesApiError, classifyTransportError, extractUpstreamMessage } from './utils/errors.js';
 import { wrapSseStreamWithKeepAlive } from './utils/sse-keepalive.js';
 import { createLogger, type Logger } from './utils/logger.js';
@@ -1621,6 +1622,15 @@ export default {
           }
 
           let modelName = body.model;
+          const contextModelMatch = typeof modelName === 'string' ? /^(.+)\[(?:1m|\d+k)\]$/i.exec(modelName) : null;
+
+          if ((path === '/v1/messages' || path.startsWith('/v1/messages?'))
+            && contextModelMatch
+            && hasBetaFeature(validateBetaFeatures(request.headers.get('anthropic-beta')), 'context-1m-2025-08-07')) {
+            modelName = contextModelMatch[1];
+            body.model = modelName;
+            bodyText = JSON.stringify(body);
+          }
 
           // For generateContent/countTokens endpoint, extract model from URL if not in body
           if (!modelName && (path.startsWith('/v1beta/models/') || path.startsWith('/v1/models/')) && (path.includes(':generateContent') || path.includes(':streamGenerateContent') || path.includes(':countTokens'))) {

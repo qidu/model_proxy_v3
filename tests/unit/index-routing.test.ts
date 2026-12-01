@@ -247,6 +247,189 @@ api_key = "dashboard-secret"
     assert.deepEqual(body.content, [{ type: 'text', text: 'plain ok' }]);
   });
 
+  it('strips supported terminal context markers for Messages only when the matching beta is present', async () => {
+    writeFileSync(configPath, `
+[models.default]
+upstream_mode = "anthropic-messages"
+base_url = "https://anthropic.example"
+api_key = "anthropic-key"
+`, 'utf8');
+    clearProxyConfigCache();
+
+    const beta = 'prompt-caching-2024-07-31, context-1m-2025-08-07';
+    for (const marker of ['[1m]', '[1M]', '[200k]', '[200K]']) {
+      let upstreamBody: Record<string, unknown> = {};
+      let upstreamBeta: string | null = null;
+      globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+        upstreamBody = JSON.parse(String(init?.body));
+        upstreamBeta = new Headers(init?.headers).get('anthropic-beta');
+        return new Response(JSON.stringify({ id: 'msg-1m', type: 'message', role: 'assistant', content: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      const response = await handler.fetch(new Request('http://proxy/v1/messages', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer client-key',
+          'Content-Type': 'application/json',
+          'anthropic-beta': beta,
+        },
+        body: JSON.stringify({
+          model: `claude-sonnet-4-5-20250929${marker}`,
+          max_tokens: 32,
+          messages: [{ role: 'user', content: 'hello' }],
+        }),
+      }), env());
+
+      assert.equal(response.status, 200);
+      assert.equal(upstreamBody.model, 'claude-sonnet-4-5-20250929');
+      assert.equal(upstreamBody.context_length, undefined);
+      assert.equal(upstreamBeta, beta);
+    }
+  });
+
+  it('omits the Anthropic beta and context fields for an OpenAI upstream', async () => {
+    let upstreamBody: Record<string, unknown> = {};
+    let upstreamBeta: string | null = null;
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      upstreamBody = JSON.parse(String(init?.body));
+      upstreamBeta = new Headers(init?.headers).get('anthropic-beta');
+      return new Response(JSON.stringify({
+        id: 'chat-1m', object: 'chat.completion', created: 1, model: 'gpt-test',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    const response = await handler.fetch(new Request('http://proxy/v1/messages', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer client-key',
+        'Content-Type': 'application/json',
+        'anthropic-beta': 'context-1m-2025-08-07',
+      },
+      body: JSON.stringify({
+        model: 'gpt-test[1m]',
+        max_tokens: 32,
+        messages: [{ role: 'user', content: 'hello' }],
+      }),
+    }), env());
+
+    assert.equal(response.status, 200);
+    assert.equal(upstreamBody.model, 'gpt-test');
+    assert.equal(upstreamBody.max_tokens, 32);
+    assert.equal(upstreamBody.context_length, undefined);
+    assert.equal(upstreamBody.context_window, undefined);
+    assert.equal(upstreamBeta, null);
+  });
+
+  it('omits the Anthropic beta and context fields for a Gemini upstream', async () => {
+    writeFileSync(configPath, `
+[models.default]
+upstream_mode = "gemini-generatecontent"
+base_url = "https://gemini.example"
+api_key = "gemini-key"
+`, 'utf8');
+    clearProxyConfigCache();
+
+    let seenUrl = '';
+    let upstreamBody: Record<string, any> = {};
+    let upstreamBeta: string | null = null;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      seenUrl = String(input);
+      upstreamBody = JSON.parse(await sentBodyText(init));
+      upstreamBeta = new Headers(init?.headers).get('anthropic-beta');
+      return new Response(JSON.stringify({
+        candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 1, totalTokenCount: 3 },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    const response = await handler.fetch(new Request('http://proxy/v1/messages', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer client-key',
+        'Content-Type': 'application/json',
+        'anthropic-beta': 'context-1m-2025-08-07',
+      },
+      body: JSON.stringify({
+        model: 'gemini-test[1m]',
+        max_tokens: 32,
+        messages: [{ role: 'user', content: 'hello' }],
+      }),
+    }), env());
+
+    assert.equal(response.status, 200);
+    assert.match(seenUrl, /\/models\/gemini-test:generateContent$/);
+    assert.equal(upstreamBody.generation_config.max_output_tokens, 32);
+    assert.equal(upstreamBody.context_length, undefined);
+    assert.equal(upstreamBody.context_window, undefined);
+    assert.equal(upstreamBeta, null);
+  });
+
+  it('preserves the 1M model marker without the matching beta header', async () => {
+    writeFileSync(configPath, `
+[models.default]
+upstream_mode = "anthropic-messages"
+base_url = "https://anthropic.example"
+api_key = "anthropic-key"
+`, 'utf8');
+    clearProxyConfigCache();
+
+    for (const beta of [undefined, 'prompt-caching-2024-07-31']) {
+      let upstreamBody: Record<string, unknown> = {};
+      globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+        upstreamBody = JSON.parse(String(init?.body));
+        return new Response(JSON.stringify({ id: 'msg-default', type: 'message', role: 'assistant', content: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      const response = await handler.fetch(new Request('http://proxy/v1/messages', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer client-key',
+          'Content-Type': 'application/json',
+          ...(beta ? { 'anthropic-beta': beta } : {}),
+        },
+        body: JSON.stringify({
+          model: 'claude-test[1m]',
+          max_tokens: 32,
+          messages: [{ role: 'user', content: 'hello' }],
+        }),
+      }), env());
+
+      assert.equal(response.status, 200);
+      assert.equal(upstreamBody.model, 'claude-test[1m]');
+    }
+  });
+
+  it('does not strip the 1M model marker on Chat Completions', async () => {
+    let upstreamBody: Record<string, unknown> = {};
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      upstreamBody = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({
+        id: 'chat-1m', object: 'chat.completion', created: 1, model: 'gpt-test[1m]',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    const response = await handler.fetch(new Request('http://proxy/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer client-key',
+        'Content-Type': 'application/json',
+        'anthropic-beta': 'context-1m-2025-08-07',
+      },
+      body: JSON.stringify({ model: 'gpt-test[1m]', messages: [{ role: 'user', content: 'hello' }] }),
+    }), env());
+
+    assert.equal(response.status, 200);
+    assert.equal(upstreamBody.model, 'gpt-test[1m]');
+  });
+
   it('spools an inline image and sends the original bytes upstream', async () => {
     writeFileSync(configPath, `
 [models.default]

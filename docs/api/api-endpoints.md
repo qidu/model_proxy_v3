@@ -29,6 +29,22 @@ optional model id, and the trailing Claude-style endpoint (`v1/messages`, `v1/mo
 - **Use case.** Lets a single proxy instance fan out to many config-approved upstreams without a
   `[models.*]` entry per target — useful for ad-hoc probing during development.
 
+## Claude Code 1M model marker
+
+For `POST /v1/messages` (including requests with a query string), when `model` ends in
+a case-insensitive `[1m]` marker or a numeric kilo-token marker such as `[200k]` / `[200K]`,
+and the comma-separated `anthropic-beta` header contains `context-1m-2025-08-07`, the proxy
+removes the terminal context marker before model routing and upstream conversion. For an `anthropic-messages` upstream, the beta header is forwarded
+unchanged and is the Anthropic-native mechanism that requests the 1M-token context window.
+For non-Anthropic upstreams, `anthropic-beta` is omitted. Standard OpenAI Completions,
+OpenAI Responses, and Gemini request schemas have no field that sets the total context
+window, so the proxy adds no `context_length` or `context_window` field and does not turn
+output-token limits into a 1M context setting. Without either condition, the model ID is
+preserved unchanged.
+
+The marker only normalizes the model ID and accompanies the explicit beta opt-in. It does
+not make an upstream model support 1M tokens when that model does not provide the feature.
+
 ## Image input/output across format boundaries
 
 **Wire shapes the proxy produces.** In every supported direction, image bytes travel **inline in the request body** — The proxy does NOT upload images to external storage and does NOT expose any image-serving endpoint.
