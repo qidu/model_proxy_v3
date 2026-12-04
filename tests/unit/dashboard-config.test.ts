@@ -27,6 +27,9 @@ upstream_mode = "openai-completions"
 base_url = "https://category.example/v1"
 api_key = "category-secret"
 alpha = ["vendor/alpha", "https://alpha.example/v1", "model-secret", "openai-responses"]
+
+[transforms.deepseek_compat]
+schema = "anthropic-messages"
 `;
 
 let tempDir = '';
@@ -93,6 +96,7 @@ describe('dashboard config reads', () => {
     });
     assert.equal(JSON.stringify(snapshot.config).includes('category-secret'), false);
     assert.equal(JSON.stringify(snapshot.config).includes('model-secret'), false);
+    assert.deepEqual(snapshot.config.transform_sets, ['deepseek_compat']);
   });
 
   it('prefills a real model target including its secret and returns undefined for missing entries', () => {
@@ -104,6 +108,27 @@ describe('dashboard config reads', () => {
     });
     assert.equal(getModelTargetFromDashboard(env(), 'free', 'missing'), undefined);
     assert.equal(getModelTargetFromDashboard(env(), 'missing', 'alpha'), undefined);
+  });
+
+  it('persists a new model entry with its API key, mode, and selected transforms', async () => {
+    const response = await handleDashboardUpsertModelTarget(mutationRequest({
+      target: 'vendor/beta',
+      base_url: 'https://beta.example/v1',
+      api_key: 'beta-secret',
+      mode: 'anthropic-messages',
+      transforms: 'deepseek_compat',
+    }), env(), 'free', 'beta');
+    const body = await response.json();
+
+    assert.equal(response.status, 200);
+    assert.equal(JSON.stringify(body).includes('beta-secret'), false);
+    assert.deepEqual((loadProxyConfigFromPath(configPath).models.free as Record<string, unknown>).beta, [
+      'vendor/beta',
+      'https://beta.example/v1',
+      'beta-secret',
+      'anthropic-messages',
+      'deepseek_compat',
+    ]);
   });
 });
 
@@ -195,6 +220,12 @@ describe('dashboard config mutation protection and validation', () => {
         expected: 'mode is required',
         run: () => handleDashboardUpsertModelTarget(
           mutationRequest({ target: 'vendor/beta' }), env(), 'free', 'beta',
+        ),
+      },
+      {
+        expected: 'Unknown transform set: missing',
+        run: () => handleDashboardUpsertModelTarget(
+          mutationRequest({ target: 'vendor/beta', mode: 'openai-completions', transforms: 'missing' }), env(), 'free', 'beta',
         ),
       },
       {

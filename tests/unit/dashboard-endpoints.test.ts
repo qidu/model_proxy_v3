@@ -71,6 +71,10 @@ describe('dashboard page and config endpoints', () => {
     assert.ok(html.includes('<!doctype html>'));
     assert.ok(html.includes('id="configForm"'));
     assert.ok(html.includes('/dashboard/api/config'));
+    assert.ok(html.includes('id="me-steps">Step 1 of 2</div>'));
+    assert.ok(html.includes('id="me-back"'));
+    assert.ok(html.includes('Local model id'));
+    assert.ok(html.includes('Predefined transforms (optional)'));
     assert.equal(html.includes('never-render-this-key'), false);
   });
 

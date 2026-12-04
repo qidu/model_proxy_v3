@@ -5,6 +5,10 @@ Historical changes to `model_proxy_v3`. For current usage documentation, see
 
 ## Latest Changes
 
+### feat(dashboard): add connection details to the model-entry wizard
+
+The category-level **Add model entry** wizard now uses two steps. The first collects the local model id, target model id, optional base URL, and upstream mode; the second accepts an optional API key and selections from the configured `[transforms.*]` sets. Entries save through the model-target mutation endpoint, preserving existing keys and unrelated model settings.
+
 ### fix(messages): normalize Claude Code 1M model IDs
 
 `/v1/messages` requests with a terminal case-insensitive `[1m]` marker or numeric `[*k]` marker and the `context-1m-2025-08-07` beta now send the unmarked model ID upstream. Native Anthropic upstreams preserve the beta header that requests the 1M-token context window; non-Anthropic upstreams omit it. Standard OpenAI and Gemini schemas have no per-request total-context field, so no nonstandard context-length field or output-token substitution is added. Other endpoints and requests without the matching beta retain the original model ID.

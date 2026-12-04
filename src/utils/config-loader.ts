@@ -4133,6 +4133,7 @@ export interface DashboardConfigPayload {
   models: Record<string, DashboardModelCategoryConfig>;
   composite: Record<string, CompositeModelConfig>;
   schedule: Record<string, ScheduleConfig>;
+  transform_sets: string[];
   config_errors: ConfigValidationError[];
   config_warnings: ConfigValidationError[];
   global_token_limit?: string;
@@ -4148,8 +4149,9 @@ export interface DashboardConfigPayload {
  * sanitizeDashboardCategoryConfig (the GET side) maps the internal model-entry
  * array [target, base_url, api_key, mode, transforms, max_tokens] to the
  * dashboard's 3-tuple display shape [target, base_url, mode] — index 2
- * (api_key) is skipped and indices 4/5 (transforms/max_tokens) are never
- * surfaced to the dashboard UI; they are config-file-only fields.
+ * (api_key) is skipped and indices 4/5 (transforms/max_tokens) are omitted
+ * from per-row display. Transform set names are exposed separately for the
+ * model-entry wizard.
  */
 function sanitizeDashboardCategoryConfig(categoryConfig: ModelCategoryConfig): DashboardModelCategoryConfig {
   const sanitized: DashboardModelCategoryConfig = {};
@@ -4310,6 +4312,7 @@ export function toDashboardConfigPayload(config: ProxyConfig): DashboardConfigPa
     models,
     composite: sanitizeCompositeConfig(config.composite),
     schedule: sanitizeScheduleConfig(config.schedule),
+    transform_sets: Object.keys(config.transforms ?? {}),
     config_errors: (config as unknown as { _validationErrors?: ConfigValidationError[] })._validationErrors ?? [],
     config_warnings: (config as unknown as { _validationWarnings?: ConfigValidationError[] })._validationWarnings ?? [],
     global_token_limit: config.general?.global_token_limit,
@@ -4586,7 +4589,7 @@ function validateAndNormalizeDashboardModels(payload: unknown): Record<string, D
         // (mirroring sanitizeDashboardCategoryConfig on GET). Dashboard/TUI
         // clients PUT back the same 3-element tuples they GET, so the trim is a
         // no-op for them; a raw PUT that includes index 4/5 (transforms /
-        // max_tokens) is silently truncated — those fields are config-file-only.
+        // max_tokens) is truncated because bulk dashboard saves do not edit them.
         category[key] = value.slice(0, 3) as DashboardModelArrayConfig;
         continue;
       }
@@ -4983,14 +4986,15 @@ export interface ModelTargetPatch {
   base_url: string;
   api_key: string;
   mode: string;
+  transforms?: string;
 }
 
 /**
  * Add or update a `[models.<category>]` entry. `aliasKey` is the client-facing
  * name the entry is keyed under; `patch.target` is the upstream model id
  * (index 0 of the on-disk array). Internal entries are
- * `[target, base_url, api_key, mode, transforms, max_tokens]` — this function
- * only owns indices 0-3 and carries indices 4-5 over unchanged when editing.
+ * `[target, base_url, api_key, mode, transforms, max_tokens]`. Transforms are
+ * preserved unless supplied in the patch; max_tokens is always preserved.
  */
 export function upsertModelTarget(
   baseConfig: ProxyConfig,
@@ -5004,8 +5008,21 @@ export function upsertModelTarget(
   if (!target) {
     throw new Error('Target model id is required');
   }
-  if (!(UPSTREAM_MODES as readonly string[]).includes(patch.mode)) {
-    throw new Error(`Invalid upstream mode: ${patch.mode} — must be one of ${UPSTREAM_MODES.join(', ')}`);
+  const validModes = categoryName === 'EMBEDDING' || categoryName === 'embedding'
+    ? [...UPSTREAM_MODES, ...EMBEDDING_UPSTREAM_MODES]
+    : UPSTREAM_MODES;
+  if (!(validModes as readonly string[]).includes(patch.mode)) {
+    throw new Error(`Invalid upstream mode: ${patch.mode} — must be one of ${validModes.join(', ')}`);
+  }
+  const requestedTransforms = patch.transforms === undefined
+    ? undefined
+    : patch.transforms.split(',').map((name) => name.trim()).filter(Boolean);
+  if (requestedTransforms) {
+    for (const name of requestedTransforms) {
+      if (!baseConfig.transforms?.[name]) {
+        throw new Error(`Unknown transform set: ${name}`);
+      }
+    }
   }
 
   const nextModels: Record<string, ModelCategoryConfig | ModelArrayConfig> = { ...(baseConfig.models || {}) };
@@ -5053,8 +5070,9 @@ export function upsertModelTarget(
     }
   }
   const nextEntry: string[] = [target, patch.base_url, apiKey, patch.mode];
-  if (transforms !== undefined || max_tokens !== undefined) {
-    nextEntry.push(transforms ?? '', max_tokens ?? '');
+  const nextTransforms = requestedTransforms?.join(',') ?? (patch.transforms === undefined ? transforms : '');
+  if (nextTransforms || max_tokens !== undefined || (patch.transforms === undefined && transforms !== undefined)) {
+    nextEntry.push(nextTransforms ?? '', max_tokens ?? '');
   }
 
   nextCategory[key] = nextEntry;

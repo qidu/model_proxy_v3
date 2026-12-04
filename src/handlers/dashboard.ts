@@ -412,6 +412,7 @@ export async function handleDashboardUpsertModelTarget(
       api_key: typeof body.api_key === 'string' ? body.api_key : '',
       base_url: typeof body.base_url === 'string' ? body.base_url : '',
       mode: body.mode,
+      ...(typeof body.transforms === 'string' ? { transforms: body.transforms } : {}),
     });
     return jsonResponse(payload);
   } catch (error) {
@@ -665,13 +666,14 @@ export function handleDashboardPage(env: Env): Response {
     <div id="modelEntryWizard" class="modal-overlay" hidden>
       <div class="modal" role="dialog" aria-labelledby="meTitle" aria-modal="true">
         <button type="button" class="modal-close-x" id="me-close-x" aria-label="Close wizard" title="Close (Esc)">×</button>
-        <div class="wizard-steps" id="me-steps">Step 1 of 1</div>
+        <div class="wizard-steps" id="me-steps">Step 1 of 2</div>
         <h3 id="meTitle">Add model entry</h3>
         <div id="meBody"></div>
         <div class="modal-status" id="me-status"></div>
         <div class="modal-actions">
           <button type="button" class="mini-btn" id="me-cancel">Cancel</button>
-          <button type="button" class="mini-btn" id="me-submit">Create entry</button>
+          <button type="button" class="mini-btn" id="me-back" hidden>Back</button>
+          <button type="button" class="mini-btn" id="me-submit">Next</button>
         </div>
       </div>
     </div>
@@ -810,6 +812,7 @@ export function handleDashboardPage(env: Env): Response {
       const wildcardRouteHint = document.getElementById('wildcardRouteHint');
       const wildcardTestStatus = document.getElementById('wildcardTestStatus');
       let currentConfig = { models: {}, composite: {}, schedule: {} };
+      let availableTransforms = [];
       let isReadOnly = false;
       let configPathHint = '';
       let compositeResolved = [];
@@ -1383,10 +1386,8 @@ export function handleDashboardPage(env: Env): Response {
 
       // In-page wizard for adding a new [models.<category>] target model,
       // styled and structured like openAddAliasWizard. Unlike
-      // openAddModelWizard (single-step, category fixed, no api_key/mode),
-      // this collects everything the config array can hold — alias key,
-      // target model id, api key, base url, upstream mode — and picks (or
-      // creates) the category as the final step. Saves through the
+      // openAddModelWizard (category fixed), this also picks (or creates)
+      // the category as the final step. Saves through the
       // dedicated POST /dashboard/api/models/:category/:aliasKey endpoint
       // (backed by upsertModelTargetFromDashboard) rather than the generic
       // whole-page PUT, so api_key round-trips correctly and any existing
@@ -1690,11 +1691,9 @@ export function handleDashboardPage(env: Env): Response {
         renderStep1();
       }
 
-      // In-page wizard for adding a new model entry to a [models.<category>]
-      // section. Replaces the old single window.prompt. Collects key + alias
-      // + optional base_url so the row is immediately useful, and writes the
-      // correctly-shaped array ([alias] or [alias, base, '']) so the backend
-      // validator (which rejects bare 2-element arrays) accepts it.
+      // Two-step wizard for adding a model entry to a fixed [models.<category>]
+      // section. The dedicated model-target endpoint keeps api_key and existing
+      // transforms/max_tokens on other entries intact.
       function openAddModelWizard(category) {
         const overlay = document.getElementById('modelEntryWizard');
         if (!overlay) return;
@@ -1704,28 +1703,117 @@ export function handleDashboardPage(env: Env): Response {
         const bodyEl = document.getElementById('meBody');
         const statusEl = document.getElementById('me-status');
         const cancelBtn = document.getElementById('me-cancel');
+        const backBtn = document.getElementById('me-back');
         const submitBtn = document.getElementById('me-submit');
         const closeXBtn = document.getElementById('me-close-x');
-        if (!stepsEl || !titleEl || !bodyEl || !statusEl || !cancelBtn || !submitBtn || !closeXBtn) return;
+        if (!stepsEl || !titleEl || !bodyEl || !statusEl || !cancelBtn || !backBtn || !submitBtn || !closeXBtn) return;
+
+        const MODES = category === 'EMBEDDING' || category === 'embedding'
+          ? ${JSON.stringify(EMBEDDING_UPSTREAM_MODES)}
+          : ${JSON.stringify(UPSTREAM_MODES)};
+        const categoryMode = (currentConfig.models[category] || {}).upstream_mode || '';
+        const state = {
+          step: 1,
+          key: '',
+          target: '',
+          baseUrl: '',
+          mode: MODES.includes(categoryMode) ? categoryMode : MODES[0],
+          apiKey: '',
+          transforms: [],
+        };
 
         function setStatus(msg, kind) {
           statusEl.textContent = msg || '';
           statusEl.className = 'modal-status' + (kind ? ' ' + kind : '');
         }
 
-        function render() {
-          stepsEl.textContent = 'Step 1 of 1';
+        function renderStep1() {
+          state.step = 1;
+          stepsEl.textContent = 'Step 1 of 2';
           titleEl.textContent = 'Add model entry to models.' + category;
           bodyEl.innerHTML =
-            '<label for="me-key">Model key</label>' +
+            '<label for="me-key">Local model id</label>' +
             '<input type="text" id="me-key" placeholder="e.g. gpt-5-mini" autocomplete="off" />' +
-            '<div class="helper-text">Wildcard keys (e.g. "*" or "gpt-*") are treated as routing patterns, not concrete model names.</div>' +
-            '<label for="me-alias">Target model (upstream model id to map to)</label>' +
+            '<div class="helper-text">Client-facing model id. Wildcards (e.g. "*" or "gpt-*") are treated as routing patterns.</div>' +
+            '<label for="me-alias">Target model id</label>' +
             '<input type="text" id="me-alias" placeholder="e.g. gpt-5-mini-2025-08-07" autocomplete="off" />' +
             '<label for="me-base">Base URL override (optional)</label>' +
-            '<input type="text" id="me-base" placeholder="https://..." autocomplete="off" />';
+            '<input type="text" id="me-base" placeholder="https://..." autocomplete="off" />' +
+            '<label for="me-mode">Upstream mode</label>' +
+            '<select id="me-mode">' + MODES.map((mode) =>
+              '<option value="' + escapeHtml(mode) + '">' + escapeHtml(mode) + '</option>'
+            ).join('') + '</select>';
+          document.getElementById('me-key').value = state.key;
+          document.getElementById('me-alias').value = state.target;
+          document.getElementById('me-base').value = state.baseUrl;
+          document.getElementById('me-mode').value = state.mode;
+          backBtn.hidden = true;
+          submitBtn.textContent = 'Next';
+          document.getElementById('me-key').focus();
+        }
+
+        function renderStep2() {
+          state.step = 2;
+          stepsEl.textContent = 'Step 2 of 2';
+          titleEl.textContent = 'Add model entry to models.' + category;
+          const transformsHtml = availableTransforms.length
+            ? '<label>Predefined transforms (optional)</label>' +
+              '<div id="me-transforms">' + availableTransforms.map((name) =>
+                '<label style="font-weight:400;"><input type="checkbox" name="me-transform" value="' + escapeHtml(name) + '" style="width:auto;margin-right:6px;" />' + escapeHtml(name) + '</label>'
+              ).join('') + '</div>'
+            : '<div class="helper-text">No predefined transform sets are configured.</div>';
+          bodyEl.innerHTML =
+            '<label for="me-api-key">API key (optional)</label>' +
+            '<input type="text" id="me-api-key" placeholder="leave blank to reuse or inherit a key" autocomplete="off" />' +
+            '<div class="helper-text">Leave blank to reuse a matching system-stored key or inherit the category api_key.</div>' +
+            transformsHtml;
+          document.getElementById('me-api-key').value = state.apiKey;
+          bodyEl.querySelectorAll('input[name="me-transform"]').forEach((el) => {
+            el.checked = state.transforms.includes(el.value);
+          });
+          backBtn.hidden = false;
+          submitBtn.textContent = 'Create entry';
+          document.getElementById('me-api-key').focus();
+        }
+
+        function readStep2() {
+          const apiKeyInput = document.getElementById('me-api-key');
+          state.apiKey = apiKeyInput ? apiKeyInput.value.trim() : '';
+          state.transforms = Array.from(bodyEl.querySelectorAll('input[name="me-transform"]:checked')).map((el) => el.value);
+        }
+
+        function validateStep1() {
           const keyInput = document.getElementById('me-key');
-          if (keyInput) keyInput.focus();
+          const targetInput = document.getElementById('me-alias');
+          const baseInput = document.getElementById('me-base');
+          const modeInput = document.getElementById('me-mode');
+          const key = keyInput.value.trim();
+          const target = targetInput.value.trim();
+          if (!key) {
+            setStatus('Local model id is required.', 'error');
+            keyInput.focus();
+            return false;
+          }
+          if (key === 'upstream_mode' || key === 'base_url' || key === 'api_key') {
+            setStatus('Local model id "' + key + '" is reserved for category-level fields.', 'error');
+            keyInput.focus();
+            return false;
+          }
+          if (currentConfig.models[category] && currentConfig.models[category][key] !== undefined) {
+            setStatus('Local model id already exists in this category.', 'error');
+            keyInput.focus();
+            return false;
+          }
+          if (!target) {
+            setStatus('Target model id is required.', 'error');
+            targetInput.focus();
+            return false;
+          }
+          state.key = key;
+          state.target = target;
+          state.baseUrl = baseInput.value.trim();
+          state.mode = modeInput.value;
+          return true;
         }
 
         function close() {
@@ -1738,49 +1826,54 @@ export function handleDashboardPage(env: Env): Response {
           configDirty = false;
         }
 
-        function onSubmit() {
-          setStatus('');
-          const keyInput = document.getElementById('me-key');
-          const aliasInput = document.getElementById('me-alias');
-          const baseInput = document.getElementById('me-base');
-          if (!keyInput) return;
-          const key = (keyInput.value || '').trim();
-          const alias = (aliasInput && aliasInput.value || '').trim();
-          const base = (baseInput && baseInput.value || '').trim();
-          if (!key) {
-            setStatus('Model key is required.', 'error');
-            keyInput.focus();
-            return;
-          }
-          // Reserved keys the rendering/config use internally — allowing
-          // them would corrupt the category (modelEntryRow would shadow
-          // upstream_mode / base_url rows).
-          if (key === 'upstream_mode' || key === 'base_url' || key === 'api_key') {
-            setStatus('Key "' + key + '" is reserved for category-level fields.', 'error');
-            keyInput.focus();
-            return;
-          }
-          if (currentConfig.models[category] && currentConfig.models[category][key] !== undefined) {
-            setStatus('Model key already exists in this category.', 'error');
-            keyInput.focus();
-            return;
-          }
-          // Build the array shape the backend validator accepts. A bare
-          // 2-element [alias, base] is rejected (see collectConfigPayload
-          // comment), so emit 1 or 3 elements.
-          const value = base ? [alias, base, ''] : [alias];
-          currentConfig.models[category][key] = value;
-          renderConfigForm(currentConfig);
-          saveConfig().then(function () {
-            close();
-          }).catch(function (err) {
-            delete currentConfig.models[category][key];
+        function finalize() {
+          setStatus('Saving...');
+          submitBtn.disabled = true;
+          dashboardFetch('/dashboard/api/models/' + encodeURIComponent(category) + '/' + encodeURIComponent(state.key), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              target: state.target,
+              api_key: state.apiKey,
+              base_url: state.baseUrl,
+              mode: state.mode,
+              transforms: state.transforms.join(','),
+            }),
+          }).then(async (res) => {
+            const result = await res.json();
+            submitBtn.disabled = false;
+            if (!res.ok) {
+              setStatus('Save failed: ' + (result.error || 'unknown error'), 'error');
+              return;
+            }
+            currentConfig.models = result.models || {};
+            currentConfig.composite = result.composite || {};
+            currentConfig.schedule = result.schedule || {};
+            availableTransforms = result.transform_sets || availableTransforms;
             renderConfigForm(currentConfig);
+            close();
+          }).catch((err) => {
+            submitBtn.disabled = false;
             setStatus('Save failed: ' + (err && err.message ? err.message : err), 'error');
           });
         }
 
+        function onSubmit() {
+          setStatus('');
+          if (state.step === 1) {
+            if (validateStep1()) renderStep2();
+            return;
+          }
+          readStep2();
+          finalize();
+        }
+
         cancelBtn.onclick = function () { close(); };
+        backBtn.onclick = function () {
+          setStatus('');
+          readStep2();
+          renderStep1();
+        };
         submitBtn.onclick = function () { onSubmit(); };
         closeXBtn.onclick = function () { close(); };
 
@@ -1793,7 +1886,7 @@ export function handleDashboardPage(env: Env): Response {
         document.addEventListener('keydown', overlay._meKeydown);
 
         overlay.hidden = false;
-        render();
+        renderStep1();
       }
 
       // In-page wizard for adding a new schedule alias. Steps:
@@ -3104,6 +3197,7 @@ export function handleDashboardPage(env: Env): Response {
           composite: json.config.composite || {},
           schedule: json.config.schedule || {},
         };
+        availableTransforms = json.config.transform_sets || [];
         // Baseline for the per-alias Save/Discard bars, before the re-render
         // recomputes dirty states against it.
         savedComposite = JSON.parse(JSON.stringify(currentConfig.composite));
