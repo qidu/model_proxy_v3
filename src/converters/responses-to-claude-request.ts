@@ -1,6 +1,7 @@
 import type { Logger } from '../types/shared.js';
 import { isBlobRef } from '../utils/blob-refs.js';
 import { ValidationError } from '../utils/errors.js';
+import { normalizeClaude5Thinking } from '../utils/thinking.js';
 import { stringify } from '../utils/stringify.js';
 import { decodeDataUriOrRef } from './claude-to-gemini.js';
 import { parseToolArguments } from './openai-to-gemini.js';
@@ -357,5 +358,6 @@ export function responsesToClaudeBody(
   if (namespaceMap.size > 0) {
     Object.defineProperty(body, NAMESPACE_MAP_KEY, { value: namespaceMap, enumerable: false });
   }
+  normalizeClaude5Thinking(body, model);
   return body;
 }

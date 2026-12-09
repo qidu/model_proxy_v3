@@ -23,6 +23,8 @@ import {
   mergeThinkingConfigs,
   createThinkingBlock,
   validateThinkingForTokenCounting,
+  isClaude5Target,
+  normalizeClaude5Thinking,
 } from '../../src/utils/thinking.js';
 
 // ---------------------------------------------------------------------------
@@ -68,6 +70,59 @@ describe('normalizeOpenAIToClaudeThinking', () => {
   it('returns undefined when enabled is not a boolean', () => {
     assert.equal(normalizeOpenAIToClaudeThinking({ enabled: 'yes' }), undefined);
     assert.equal(normalizeOpenAIToClaudeThinking({ budget_tokens: 100 }), undefined);
+  });
+});
+
+describe('normalizeClaude5Thinking', () => {
+  it('replaces a manual budget with adaptive thinking and the equivalent effort', () => {
+    const body: Record<string, unknown> = {
+      thinking: { type: 'enabled', budget_tokens: 3000 },
+      output_config: { format: { type: 'json_schema', schema: { type: 'object' } } },
+    };
+    normalizeClaude5Thinking(body, 'claude-opus-5-5');
+    assert.deepEqual(body.thinking, { type: 'adaptive' });
+    assert.deepEqual(body.output_config, {
+      effort: 'medium', format: { type: 'json_schema', schema: { type: 'object' } },
+    });
+  });
+
+  it('preserves explicit effort and adaptive display settings', () => {
+    const body: Record<string, unknown> = {
+      thinking: { type: 'adaptive', display: 'summarized', budget_tokens: 3000 },
+      output_config: { effort: 'max' },
+    };
+    normalizeClaude5Thinking(body, 'global.anthropic.claude-sonnet-5-5');
+    assert.deepEqual(body.thinking, { type: 'adaptive', display: 'summarized' });
+    assert.deepEqual(body.output_config, { effort: 'max' });
+  });
+
+  it('leaves effort unset so the native API default applies', () => {
+    const body: Record<string, unknown> = { thinking: { type: true } };
+    normalizeClaude5Thinking(body, 'claude-haiku-5-5-20261201');
+    assert.deepEqual(body.thinking, { type: 'adaptive' });
+    assert.equal('output_config' in body, false);
+  });
+
+  it('turns disabled thinking into adaptive only on models that require it', () => {
+    for (const model of ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2']) {
+      const body: Record<string, unknown> = { thinking: { type: 'disabled' } };
+      normalizeClaude5Thinking(body, model);
+      assert.deepEqual(body, { thinking: { type: 'adaptive' } });
+    }
+    for (const model of ['claude-opus-5', 'claude-sonnet-5']) {
+      const body: Record<string, unknown> = { thinking: { type: 'disabled' } };
+      normalizeClaude5Thinking(body, model);
+      assert.deepEqual(body, { thinking: { type: 'disabled' } });
+    }
+  });
+
+  it('leaves older model IDs unchanged', () => {
+    for (const model of ['claude-opus-4-5-20251101', 'claude-3-5-sonnet-20241022', 'claude-opus-4-6']) {
+      assert.equal(isClaude5Target(model), false);
+      const body: Record<string, unknown> = { thinking: { type: 'enabled', budget_tokens: 3000 } };
+      normalizeClaude5Thinking(body, model);
+      assert.deepEqual(body, { thinking: { type: 'enabled', budget_tokens: 3000 } });
+    }
   });
 });
 

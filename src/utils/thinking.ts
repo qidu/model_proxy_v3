@@ -5,6 +5,37 @@
  */
 
 import { ThinkingConfigParam } from '../types/claude.js';
+import { budgetToReasoningEffort } from '../converters/claude-to-openai.js';
+
+export function isClaude5Target(model: string): boolean {
+  return /claude-[a-z]+-5(?:-|$)/i.test(model);
+}
+
+function isAlwaysThinkingClaude5Target(model: string): boolean {
+  return /claude-(?:fable-5|(?:opus|sonnet|haiku)-5-5)(?:-|$)/i.test(model);
+}
+
+/** Claude 5 replaces manual thinking budgets with adaptive thinking; some versions never accept disabled thinking. */
+export function normalizeClaude5Thinking(body: Record<string, unknown>, model: string): void {
+  if (!isClaude5Target(model)) return;
+  const thinking = body.thinking;
+  if (!thinking || typeof thinking !== 'object' || Array.isArray(thinking)) return;
+  const config = thinking as Record<string, unknown>;
+  const disabled = config.type === 'disabled' || config.type === false || config.enabled === false;
+  if (disabled && !isAlwaysThinkingClaude5Target(model)) return;
+  if (!disabled && config.type !== 'enabled' && config.type !== true && config.type !== 'adaptive' && config.enabled !== true) return;
+
+  const outputConfig = body.output_config;
+  if (outputConfig !== undefined && (!outputConfig || typeof outputConfig !== 'object' || Array.isArray(outputConfig))) return;
+  const output = (outputConfig ?? {}) as Record<string, unknown>;
+  const budget = config.budget_tokens;
+  const effort = output.effort ?? body.reasoning_effort ??
+    (typeof budget === 'number' ? budgetToReasoningEffort(budget) : undefined);
+  if (effort !== undefined) body.output_config = { ...output, effort };
+  body.thinking = { ...config, type: 'adaptive' };
+  delete (body.thinking as Record<string, unknown>).budget_tokens;
+  delete (body.thinking as Record<string, unknown>).enabled;
+}
 
 /**
  * Convert an OpenAI-style thinking field ({ enabled: true, budget_tokens: N })

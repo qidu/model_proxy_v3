@@ -5,6 +5,11 @@ Historical changes to `model_proxy_v3`. For current usage documentation, see
 
 ## Latest Changes
 
+### fix(anthropic): use adaptive thinking for Claude 5 targets
+
+Native Anthropic Messages pass-through and the Responses, Interactions, and generateContent request converters now translate legacy enabled thinking and `budget_tokens` into `thinking.type = "adaptive"` for resolved `claude-*-5-*` target models. Explicit effort and structured-output settings are preserved, legacy budgets map to the corresponding effort, and omitted effort continues to use the native API default. Disabled thinking becomes adaptive on Opus 5.5, Sonnet 5.5, Haiku 5.5, and Fable targets, which require thinking; Opus 5, Sonnet 5, older Claude targets, and their disabled-thinking behavior remain unchanged.
+https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id
+
 ### fix(agent-tui): answer prompts submitted after budget exhaustion
 
 For both engines, non-empty prompts entered after the token or turn limit is reached now receive the exact response

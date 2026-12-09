@@ -1,6 +1,7 @@
 import type { Logger } from '../types/shared.js';
 import { isBlobRef, rebindBlobRef } from '../utils/blob-refs.js';
 import { ValidationError } from '../utils/errors.js';
+import { normalizeClaude5Thinking } from '../utils/thinking.js';
 import { fetchImageAsInlineData } from '../utils/image-fetch.js';
 import { stringify } from '../utils/stringify.js';
 import { normalizeEffort, recursivelyCleanSchema } from './claude-to-openai.js';
@@ -327,5 +328,6 @@ export async function geminiToClaudeBody(
   for (const [field, value] of unsupported) {
     if (value !== undefined) warn(options, `${field} has no faithful Claude Messages equivalent; dropped`);
   }
+  normalizeClaude5Thinking(body, model);
   return body;
 }

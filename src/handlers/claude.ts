@@ -18,6 +18,7 @@ import { createRefAwareJsonBody } from '../utils/ref-serializer.js';
 import { admitResponseMaterialization, type AdmissionLease } from '../utils/spool-admission.js';
 import { receiveResponseBody, withResponseText } from '../utils/spool-response.js';
 import { getSpoolConfig } from '../utils/spool.js';
+import { normalizeClaude5Thinking } from '../utils/thinking.js';
 
 /**
  * Handle native Claude API request (pass-through)
@@ -90,6 +91,7 @@ export async function handleClaudeRequest(
         requestBody.thinking = { type: 'disabled' };
         activeLogger.debug(requestId, 'thinking not set, defaulting to disabled');
     }
+    normalizeClaude5Thinking(requestBody, modelId || requestBody.model as string);
 
     activeLogger.debug(requestId, `Claude native upstream: ${targetUrl}`);
     activeLogger.debug(requestId, `Model: ${modelId || requestBody.model}`);

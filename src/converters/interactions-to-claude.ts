@@ -1,6 +1,7 @@
 import type { Logger } from '../types/shared.js';
 import { isBlobRef, rebindBlobRef } from '../utils/blob-refs.js';
 import { ValidationError } from '../utils/errors.js';
+import { isClaude5Target, normalizeClaude5Thinking } from '../utils/thinking.js';
 import { stringify } from '../utils/stringify.js';
 import { normalizeEffort, recursivelyCleanSchema } from './claude-to-openai.js';
 import { classifyInteractionsInput, functionArgs, interactionResponseSchema, type InteractionsInputEntry } from './interactions-to-gemini.js';
@@ -398,7 +399,7 @@ export function interactionsToClaudeBody(
   }
   if (Object.keys(outputConfig).length > 0) body.output_config = outputConfig;
   if (config.thinking_summaries === 'auto') {
-    if (/claude-(?:opus|sonnet)-4-6(?:$|-)/.test(model)) {
+    if (isClaude5Target(model) || /claude-(?:opus|sonnet)-4-6(?:$|-)/.test(model)) {
       body.thinking = { type: 'adaptive' };
     } else {
       const maxTokens = body.max_tokens as number;
@@ -429,5 +430,6 @@ export function interactionsToClaudeBody(
   for (const [field, value] of unsupported) {
     if (value !== undefined) warn(options, `${field} has no faithful Claude Messages equivalent; dropped`);
   }
+  normalizeClaude5Thinking(body, model);
   return body;
 }
