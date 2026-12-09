@@ -171,6 +171,32 @@ function transcript(engine: FreehandSessionEngine): any[] {
 }
 
 describe('FreehandSessionEngine', () => {
+  it('states the requested-scope boundary in the prompt and every turn status', async () => {
+    const { engine, requests } = await engineFor([
+      { calls: [bashCall(nodeCommand("process.stdout.write('reviewed')"))] },
+      { text: 'done' },
+    ]);
+
+    engine.setBudget({ tokens: 50_000, turns: 40 });
+    await engine.prompt('Review the README diff');
+
+    const system = requests[0].body.messages[0];
+    assert.equal(system.role, 'system');
+    assert.match(system.content, /Treat the user's requested scope as a hard boundary/);
+    assert.match(system.content, /For a request scoped to a file or diff, inspect only that file or diff/);
+    assert.match(system.content, /stop and ask for permission first/);
+    const statuses = transcript(engine).filter((item) => item.content?.startsWith('[harness] turn '));
+    assert.equal(statuses.length, 2);
+    for (const status of statuses) {
+      assert.match(status.content, /budget 50000 tokens \/ 40 turns/);
+      assert.match(status.content, /obey the original requested scope; do not expand the task$/);
+    }
+    const nextRequestStatus = requests[1].body.messages.find(
+      (item: any) => item.content?.startsWith('[harness] turn '),
+    );
+    assert.match(nextRequestStatus.content, /budget 50000 tokens \/ 40 turns/);
+  });
+
   it('runs tool calls sequentially and sends their results through loopback chat completions', async () => {
     const first = nodeCommand("require('fs').writeFileSync('first.txt','one')");
     const second = nodeCommand("process.stdout.write(require('fs').readFileSync('first.txt','utf8'))");

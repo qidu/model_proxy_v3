@@ -398,11 +398,12 @@ class PromptScreen implements Component {
 }
 
 /**
- * Wraps an Input to draw a full-width '─' rule above it, separating the pinned
- * bottom input row from the scrolling conversation. pi-tui ships no separator
- * component, and the root Box is constructed with paddingX 0, so children are
- * handed the full terminal width — the rule is drawn at exactly that width and
- * cannot wrap onto a second line.
+ * Wraps an Input to draw a full-width separator above it, separating the pinned
+ * bottom input row from the scrolling conversation. The supplied token-budget
+ * progress fraction replaces leading '─' characters with '·', from left to right.
+ * pi-tui ships no separator component, and the root Box is constructed with
+ * paddingX 0, so children are handed the full terminal width — the separator is
+ * drawn at exactly that width and cannot wrap onto a second line.
  *
  * `focused` is forwarded because the Input only emits its CURSOR_MARKER when
  * focused, and the TUI needs that marker to place the hardware cursor. The inner
@@ -410,7 +411,7 @@ class PromptScreen implements Component {
  * columns, so there is nothing to subtract.
  */
 export class RuledInput implements Component, Focusable {
-  constructor(private readonly input: Input) {
+  constructor(private readonly input: Input, private readonly getProgress: () => number = () => 0) {
     historyReset();
   }
   get focused(): boolean {
@@ -450,7 +451,9 @@ export class RuledInput implements Component, Focusable {
     // A non-positive width (pathologically narrow or zero-width terminal)
     // yields no rule at all: String.repeat would throw RangeError, and
     // dim('') would emit stray SGR bytes for an invisible line.
-    const rule = width > 0 ? dim('─'.repeat(width)) : '';
+    const progress = width > 0 ? Math.max(0, Math.min(1, this.getProgress())) : 0;
+    const dots = Math.ceil(progress * width);
+    const rule = width > 0 ? dim(`${'·'.repeat(dots)}${'─'.repeat(width - dots)}`) : '';
     return [rule, ...this.input.render(width)];
   }
 }
@@ -580,6 +583,7 @@ let budgetHit = false;
 let quitRequested = false;
 let tokensUsed = 0;
 let turnsUsed = 0;
+let statusBudget: Budget = {};
 let currentAssistantMessageContent = '';
 // Input routing for mid-run submissions: false (default) queues a followUp —
 // the message runs only after the agent would otherwise stop; true (toggled
@@ -702,7 +706,7 @@ async function startPersistentTui(): Promise<void> {
   // `bottomInput` stays the bare Input (onSubmit/setValue call sites below are
   // unchanged); the wrapper exists only to draw the '─' rule above it, so it is
   // what gets mounted and focused.
-  const inputRow = new RuledInput(bottomInput);
+  const inputRow = new RuledInput(bottomInput, () => statusBudget.tokens ? tokensUsed / statusBudget.tokens : 0);
   root.addChild(inputRow);
 
   persistentTui.addChild(root);
@@ -948,12 +952,13 @@ function stopTuiSpinner(clear = false): void {
   }
 }
 
-/** Build the shared `(π …)` status line: skill/tool tallies, the de-duped
- *  tool-name list, and animated dots while a tool is in flight. Rendered by
- *  the TUI status bar (updateStatusBar) and, when no TUI owns the screen, the
- *  raw process-log line in runAgentSession — one function so the two renderers
- *  can never drift apart (they once did, and the status bar showed stale
- *  zeros while the process log showed live counts). */
+/** Build the shared `(π runs …)` status line: skill/tool tallies, compact
+ *  token/turn usage against the selected budget, the de-duped tool-name list,
+ *  and animated dots while a tool is in flight. Rendered by the TUI status bar
+ *  (updateStatusBar) and, when no TUI owns the screen, the raw process-log line
+ *  in runAgentSession — one function so the two renderers can never drift apart
+ *  (they once did, and the status bar showed stale zeros while the process log
+ *  showed live counts). */
 function buildStatusLine(): string {
   const skillsList = selected.size > 0 ? `(${[...selected].join(',')})` : '';
   // De-duped union of completed tool calls plus any still in flight, so
@@ -968,10 +973,13 @@ function buildStatusLine(): string {
   // Only animate dots while at least one tool is in flight; idle turns
   // show a stable suffix so the line doesn't keep flickering for no
   // reason between the agent's text deltas.
-  const dots = pendingToolNames.length > 0 ? ` ${'.'.repeat(progressTick + 1)}` : '';
+  const dots = pendingToolNames.length > 0 ? ` ${'·'.repeat(progressTick + 1)}` : '';
   const parts = [skillsList, toolsList].filter((p) => p !== '').join(' | ');
   const suffix = parts !== '' ? ` ${parts}` : '';
-  return dim(`(${sessionAgentLabel} ${skillsUsed} skills, ${toolsUsed} tools, ${resultsReceived} results)${suffix}${dots}`);
+  const usage = formatStatusUsage(tokensUsed, turnsUsed, statusBudget);
+  const usageSuffix = usage ? ` | ${usage}` : '';
+  return dim(`(${sessionAgentLabel} runs ${skillsUsed} skills, ${toolsUsed} tools, ${resultsReceived} results`
+    + `${usageSuffix})${suffix}${dots}`);
 }
 
 /** Update the status bar with current stats */
@@ -1311,16 +1319,26 @@ const TOKEN_MULTIPLIERS: Record<string, number> = {
   k: 1_000, m: 1_000_000, b: 1_000_000_000, t: 1_000_000_000_000,
 };
 
-// Applied when the budget prompt is left blank OR submitted with its prefill
+// Applied when the Pi budget prompt is left blank OR submitted with its prefill
 // unchanged (see startAgentSession). At a realistic ~30k tokens/turn the 100-
 // turn cap is the limit that normally trips first (≈3m tokens), well inside
 // the 50m token budget: the turn cap bounds a runaway loop, and the token
 // budget is the outer bound for runs with unusually large turns.
 export const DEFAULT_BUDGET: Budget = { tokens: 50_000_000, turns: 100 };
 
-// Prefilled into the budget prompt. Compared against the submitted value to
+// Prefilled into the Pi budget prompt. Compared against the submitted value to
 // detect "took the default", so it must stay in sync with DEFAULT_BUDGET.tokens.
 export const BUDGET_PROMPT_DEFAULT = '50m';
+
+export const FREEHAND_DEFAULT_BUDGET: Budget = { tokens: 20_000_000, turns: 30 };
+export const FREEHAND_BUDGET_PROMPT_DEFAULT = '20m';
+
+export const BUDGET_REACHED_RESPONSE = 'BUDGET reaches';
+
+export function budgetAcknowledgementAction(value: string | null): 'exit' | 'reject' {
+  if (value === null || value.trim() === '' || QUIT_COMMANDS.has(value.trim().toLowerCase())) return 'exit';
+  return 'reject';
+}
 
 /** Parse a single positive number (with optional k/m/b/t suffix) as a
  *  token limit. Returns null if the input isn't a positive number. */
@@ -1403,18 +1421,30 @@ export function formatBudget(budget: Budget): string {
   return parts.join(' / ');
 }
 
-/** Compact million/billion-scale token usage to at most two decimal places. */
-function formatTokensUsed(tokens: number): string {
-  if (tokens >= 1_000_000_000) return `${(tokens / 1_000_000_000).toFixed(2).replace(/\.?0+$/, '')}b`;
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}m`;
+function formatCompactTokens(tokens: number): string {
+  if (tokens >= 1_000_000_000_000) return `${(tokens / 1_000_000_000_000).toFixed(1).replace(/\.0$/, '')}t`;
+  if (tokens >= 1_000_000_000) return `${(tokens / 1_000_000_000).toFixed(1).replace(/\.0$/, '')}b`;
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, '')}m`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
   return String(tokens);
 }
 
-/** Per-task usage line, e.g. "usage: 1.93m tokens / 50m limit and 1 / 100 turns".
+export function formatStatusUsage(tokens: number, turns: number, budget: Budget): string {
+  const parts: string[] = [];
+  if (budget.tokens !== undefined) {
+    parts.push(`${formatCompactTokens(tokens)}/${formatCompactTokens(budget.tokens)} tokens`);
+  }
+  if (budget.turns !== undefined) parts.push(`${turns}/${budget.turns} turns`);
+  return parts.join(', ');
+}
+
+/** Per-task usage line, e.g. "usage: 1.9m tokens / 50m limit and 1 / 100 turns".
  *  A pair is omitted entirely when the budget leaves that dimension unbounded. */
 export function formatUsage(tokensUsed: number, turnsUsed: number, budget: Budget): string {
   const parts: string[] = [];
-  if (budget.tokens !== undefined) parts.push(`${formatTokensUsed(tokensUsed)} tokens / ${formatTokenBudget(budget.tokens)} limit`);
+  if (budget.tokens !== undefined) {
+    parts.push(`${formatCompactTokens(tokensUsed)} tokens / ${formatTokenBudget(budget.tokens)} limit`);
+  }
   if (budget.turns !== undefined) parts.push(`${turnsUsed} / ${budget.turns} turns`);
   return `usage: ${parts.join(' and ')}`;
 }
@@ -1935,24 +1965,26 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
   agent = await buildSessionEngine(selectedAlias, selectedApi);
 
   // -- Budget prompt --
-  let budget: Budget | null = headless ? DEFAULT_BUDGET : null;
+  const defaultBudget = engineKind === 'freehand' ? FREEHAND_DEFAULT_BUDGET : DEFAULT_BUDGET;
+  const budgetPromptDefault = engineKind === 'freehand' ? FREEHAND_BUDGET_PROMPT_DEFAULT : BUDGET_PROMPT_DEFAULT;
+  let budget: Budget | null = headless ? defaultBudget : null;
   while (!budget) {
-    const raw = await promptText(
-      `\n[${sessionAgentLabel} budget] Set task budget (e.g. 1000000 or 1m for tokens, e.g. 40 for turns), /quit or /exit to end.\nOr leave blank as DEFAULT budget (${formatBudget(DEFAULT_BUDGET)}):`,
-      BUDGET_PROMPT_DEFAULT,
-    );
+    const budgetPrompt = `\n[${sessionAgentLabel} budget] Set task budget `
+      + '(e.g. 1000000 or 1m for tokens, e.g. 40 for turns), /quit or /exit to end.'
+      + `\nOr leave blank as DEFAULT budget (${formatBudget(defaultBudget)}):`;
+    const raw = await promptText(budgetPrompt, budgetPromptDefault);
     if (raw === null || QUIT_COMMANDS.has(raw.trim().toLowerCase())) {
       console.log(dim('No budget entered — exiting agent session.\nbye!'));
       return;
     }
     // Blank input and accepting the prefill unchanged both mean "the
-    // default" — so both yield the combined DEFAULT_BUDGET. Without this,
-    // submitting the prefill would run parseBudget(BUDGET_PROMPT_DEFAULT)
+    // default" — so both yield the selected engine's combined default. Without
+    // this, submitting the prefill would run parseBudget(budgetPromptDefault)
     // = tokens-only and silently drop the turn cap, making the two ways of
     // taking the default behave in opposite ways (one nearly unbounded,
     // one capped).
-    if (!raw.trim() || raw.trim().toLowerCase() === BUDGET_PROMPT_DEFAULT) {
-      budget = DEFAULT_BUDGET;
+    if (!raw.trim() || raw.trim().toLowerCase() === budgetPromptDefault) {
+      budget = defaultBudget;
       break;
     }
     budget = parseBudget(raw);
@@ -1960,6 +1992,8 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
       console.error(`[${sessionAgentLabel} budget] Could not parse "${raw}" — enter a bare integer for turns (e.g. 20) or a k/m-suffixed value for tokens (e.g. 50k), or leave blank for the default.`);
     }
   }
+  agent.setBudget?.(budget);
+  statusBudget = budget;
   if (headless) {
     await runHeadlessAgentTask(agent, source.prompt!, budget);
     return;
@@ -2249,14 +2283,17 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
         const ackMsg = new Markdown(dim(`\n[${sessionAgentLabel} budget] reached — press enter or type /q to exit:`), 1, 1, currentTheme, dimStyle);
         conversationArea.addChild(ackMsg);
         requestRender();
-        // Wait for acknowledgment
+        // Wait for acknowledgment. New prompts do not start another task after
+        // either limit is exhausted; tell the user instead of ignoring them.
         await new Promise<void>((resolve) => {
           nextTaskResolver = (value) => {
-            // Blank input is the documented way out here too ("press enter"),
-            // matching the top-level loop, which treats it as end-of-session.
-            if (value === null || value.trim() === '' || QUIT_COMMANDS.has(value.trim().toLowerCase())) {
+            if (budgetAcknowledgementAction(value) === 'exit') {
               resolve();
+              return;
             }
+            const limitMsg = new Markdown(dim(BUDGET_REACHED_RESPONSE), 1, 1, currentTheme, dimStyle);
+            conversationArea.addChild(limitMsg);
+            requestRender();
           };
         });
         clearAgentTitle();

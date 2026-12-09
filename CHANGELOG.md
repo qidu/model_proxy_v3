@@ -5,6 +5,43 @@ Historical changes to `model_proxy_v3`. For current usage documentation, see
 
 ## Latest Changes
 
+### fix(agent-tui): answer prompts submitted after budget exhaustion
+
+For both engines, non-empty prompts entered after the token or turn limit is reached now receive the exact response
+`BUDGET reaches` instead of being ignored. No new model task is started. Blank input, cancellation, and the existing
+quit commands still exit the exhausted session.
+
+### feat(agent-tui): show compact run usage in the status line
+
+Pi and FreeHand status lines now use `runs` and include compact token/turn usage against the selected budget, for
+example `(FreeHand runs 0 skills, 43 tools, 43 results | 969.6k/10m tokens, 21/30 turns)`. Task-completion summaries
+also abbreviate used tokens with `k`, `m`, `b`, or `t`, rounded to one decimal place.
+
+### feat(agent-tui): use middle-dot task progress markers
+
+Both Pi and FreeHand now replace leading `─` characters above the input with `·` from left to right in proportion
+to consumed tokens against the selected token budget. The fill is rounded up to the available terminal columns,
+accumulates across follow-ups, and clamps at full; turn-only budgets retain the plain separator. The animated suffix
+after in-flight tool names also uses `·` instead of `.`.
+
+### fix(agent): reduce the default FreeHand budget
+
+FreeHand now defaults to 20m tokens / 30 turns for headless tasks and when the interactive budget prompt is left
+blank or its prefill is accepted. Pi retains its existing 50m-token / 100-turn default, and explicit budget input
+remains unchanged for both engines.
+
+### feat(agent): report FreeHand budgets to the model
+
+FreeHand per-turn status messages now include the selected token and turn budgets alongside cumulative usage
+and elapsed time. Headless tasks report the default budget, interactive tasks report the chosen budget, and Pi
+behavior remains unchanged.
+
+### fix(agent): keep FreeHand tasks within the requested scope
+
+FreeHand's system prompt now treats file and diff boundaries as hard limits and requires permission before broader
+investigation or extra work. Each per-turn status line also reminds the model to obey the original scope without
+expanding the task.
+
 ### feat(agent): add an optional Node FreeHand engine
 
 Interactive `--agent` sessions and one-shot `--model <id> --prompt <text>` tasks now accept `--agent-engine pi|freehand` or `AGENT_ENGINE=pi|freehand`; Pi remains the default. The new FreeHand v1 engine is a Node behavioral port that uses loopback OpenAI Chat Completions, one `bash` tool with model-set timeouts, sequential tool execution, bounded retries, cancellation, session budgets, follow-up tasks, and turn-boundary steering. Its private temporary session contains an editable provider-native `transcript.json`; malformed edits retain the previous context, and API-rejected edits restore the last accepted transcript. FreeHand requires no Python installation or additional package, skips Pi skills and the endpoint-schema picker, and shares the existing TUI, loopback authentication, usage accounting, and stable trajectory session IDs.

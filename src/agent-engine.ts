@@ -11,6 +11,11 @@ export interface SessionEngineUsage {
   cacheWrite: number;
 }
 
+export interface SessionEngineBudget {
+  tokens?: number;
+  turns?: number;
+}
+
 export type SessionEngineEvent =
   | { type: 'text_delta'; delta: string }
   | { type: 'tool_execution_start'; toolName: string }
@@ -27,6 +32,7 @@ export interface SessionEngine {
   steer(input: string): void;
   followUp(input: string): void;
   hasQueuedMessages(): boolean;
+  setBudget?(budget: SessionEngineBudget): void;
   abort(): void;
 }
 

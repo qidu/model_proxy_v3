@@ -3,7 +3,13 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdtemp } from 'node:fs/promises';
-import type { SessionEngine, SessionEngineEvent, SessionEngineListener, SessionEngineUsage } from './agent-engine.js';
+import type {
+  SessionEngine,
+  SessionEngineBudget,
+  SessionEngineEvent,
+  SessionEngineListener,
+  SessionEngineUsage,
+} from './agent-engine.js';
 import {
   FreehandChatError,
   retryableFreehandChatError,
@@ -71,6 +77,7 @@ export class FreehandSessionEngine implements SessionEngine {
   private toolCalls = 0;
   private lastContextTokens = 0;
   private totalUsage: SessionEngineUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  private budget: SessionEngineBudget = {};
   private readonly startedAt = Date.now();
 
   private constructor(
@@ -114,6 +121,10 @@ export class FreehandSessionEngine implements SessionEngine {
 
   hasQueuedMessages(): boolean {
     return this.steeringQueue.length > 0 || this.followUpQueue.length > 0;
+  }
+
+  setBudget(budget: SessionEngineBudget): void {
+    this.budget = { ...budget };
   }
 
   abort(): void {
@@ -251,9 +262,15 @@ export class FreehandSessionEngine implements SessionEngine {
 
   private statusLine(): string {
     const elapsed = ((Date.now() - this.startedAt) / 60_000).toFixed(1);
+    const budget = [
+      this.budget.tokens === undefined ? '' : `${this.budget.tokens} tokens`,
+      this.budget.turns === undefined ? '' : `${this.budget.turns} turns`,
+    ].filter(Boolean).join(' / ');
+    const budgetStatus = budget ? ` | budget ${budget}` : '';
     return `[harness] turn ${this.turns} | context ${this.lastContextTokens} tokens | `
       + `total in ${this.totalUsage.input} `
-      + `(cached ${this.totalUsage.cacheRead}) out ${this.totalUsage.output} | cost unknown | ${elapsed} min elapsed`;
+      + `(cached ${this.totalUsage.cacheRead}) out ${this.totalUsage.output} | cost unknown | ${elapsed} min elapsed`
+      + `${budgetStatus} | obey the original requested scope; do not expand the task`;
   }
 
   private async runTool(call: FreehandToolCall, signal: AbortSignal): Promise<string> {

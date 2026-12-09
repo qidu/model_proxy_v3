@@ -984,9 +984,10 @@ npm run server -- --agent-engine freehand --model smart-coder --prompt "Summariz
 ```
 
 Both model/prompt flags are required. `--agent` is optional and does not change the one-shot
-behavior; this mode cannot be combined with `--tui` or `--rpc`. It uses the default
-50,000,000-token / 100-turn budget and the same tools and safety limits as the selected
-interactive session below, but skips model verification and all interactive pickers.
+behavior; this mode cannot be combined with `--tui` or `--rpc`. The default budget is
+50,000,000 tokens / 100 turns for Pi or 20,000,000 tokens / 30 turns for FreeHand. Headless
+mode uses the same tools and safety limits as the selected interactive session below, but
+skips model verification and all interactive pickers.
 
 Start an interactive agent session alongside the loopback proxy—useful for exercising the
 proxy's routing, quotas, and transforms through a real agent loop without a separate client:
@@ -1008,7 +1009,9 @@ After completion, follow-up tasks continue the same conversation. Mid-run input 
 follow-up by default; ctrl-s toggles turn-boundary steering. Each run generates a UUID;
 loopback requests carry it as `x-agent-session-id`, so verification, follow-ups, and tasks
 share one proxy trajectory session. Set `TRAJ=true` to also log the full console transcript to
-a private (`0600`), per-session file under `os.tmpdir()`.
+a private (`0600`), per-session file under `os.tmpdir()`. When either budget limit is reached,
+new prompts receive `BUDGET reaches` without starting another model task; blank input or `/q`
+exits the exhausted session.
 
 **Pi:** uses [`pi-agent-core`](https://github.com/earendil-works/pi-agent-core), defaults to
 `/v1/messages`, and offers the endpoint-schema picker. Its optional skill multi-select loads
@@ -1031,6 +1034,15 @@ would smear across your prompt. Only the newest line is kept: each one replaces 
 truncated to the terminal width so it never wraps, and the row takes no space at all until the
 first log arrives. Console output goes back to the real stderr when the session ends, so
 background/non-agent logging is unaffected.
+
+**Progress:** for both Pi and FreeHand, `·` characters replace the input separator from left to
+right in proportion to consumed tokens against the token budget. For example, `167.5k/5m tokens`
+fills approximately 3.35% of the available columns. Partial columns round upward, so any token
+consumption shows at least one marker. Progress accumulates across follow-ups and stays full at or
+above the limit; turn-only budgets keep the plain `─` separator. In-flight tool activity suffixes also use `·`.
+The status includes run counts and compact usage, for example
+`(FreeHand runs 0 skills, 43 tools, 43 results | 969.6k/10m tokens, 21/30 turns)`. Task-completion
+summaries also abbreviate used tokens with `k`, `m`, `b`, or `t`.
 
 **Dependencies:** `pi-agent-core` (bundled) for Pi, and optionally the `skills` CLI
 (`npm install skills`) for Pi's dynamic skill-install tools. FreeHand uses Node built-ins and

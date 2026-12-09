@@ -12,8 +12,13 @@ import {
   parseBudget,
   formatBudget,
   formatUsage,
+  formatStatusUsage,
   DEFAULT_BUDGET,
   BUDGET_PROMPT_DEFAULT,
+  FREEHAND_DEFAULT_BUDGET,
+  FREEHAND_BUDGET_PROMPT_DEFAULT,
+  BUDGET_REACHED_RESPONSE,
+  budgetAcknowledgementAction,
   buildModelPickerItems,
   buildSelfModel,
   RuledInput,
@@ -464,6 +469,32 @@ describe('DEFAULT_BUDGET', () => {
   });
 });
 
+describe('FREEHAND_DEFAULT_BUDGET', () => {
+  it('is a combined 20,000,000-token / 30-turn budget', () => {
+    assert.deepEqual(FREEHAND_DEFAULT_BUDGET, { tokens: 20_000_000, turns: 30 });
+    assert.equal(formatBudget(FREEHAND_DEFAULT_BUDGET), '20m tokens / 30 turns');
+  });
+
+  it('keeps its prompt prefill in sync with its token count', () => {
+    assert.deepEqual(parseBudget(FREEHAND_BUDGET_PROMPT_DEFAULT), { tokens: FREEHAND_DEFAULT_BUDGET.tokens });
+  });
+});
+
+describe('budgetAcknowledgementAction', () => {
+  it('exits for blank input, cancellation, and quit commands', () => {
+    for (const value of [null, '', '   ', '/q', '/QUIT', '/quit', '/exit', '/bye']) {
+      assert.equal(budgetAcknowledgementAction(value), 'exit', JSON.stringify(value));
+    }
+  });
+
+  it('rejects new prompts with the exact budget response', () => {
+    for (const value of ['next task', '!ls', ' q ']) {
+      assert.equal(budgetAcknowledgementAction(value), 'reject', value);
+    }
+    assert.equal(BUDGET_REACHED_RESPONSE, 'BUDGET reaches');
+  });
+});
+
 describe('formatBudget', () => {
   it('formats a turns-only budget', () => {
     assert.equal(formatBudget({ turns: 20 }), '20 turns');
@@ -478,23 +509,38 @@ describe('formatBudget', () => {
   });
 });
 
-describe('formatUsage', () => {
-  it('renders used/limit for both tokens and turns', () => {
+describe('formatStatusUsage', () => {
+  it('renders compact used/limit tokens and turns', () => {
     assert.equal(
-      formatUsage(1276, 1, DEFAULT_BUDGET),
-      'usage: 1276 tokens / 50m limit and 1 / 100 turns',
+      formatStatusUsage(969_648, 21, { tokens: 10_000_000, turns: 30 }),
+      '969.6k/10m tokens, 21/30 turns',
     );
   });
 
-  it('compacts million-scale token usage to two decimal places', () => {
+  it('omits unlimited dimensions', () => {
+    assert.equal(formatStatusUsage(20_000_000, 21, { tokens: 50_000_000 }), '20m/50m tokens');
+    assert.equal(formatStatusUsage(969_648, 21, { turns: 30 }), '21/30 turns');
+  });
+});
+
+describe('formatUsage', () => {
+  it('renders compact used/limit values for both tokens and turns', () => {
+    assert.equal(
+      formatUsage(969_648, 21, { tokens: 10_000_000, turns: 30 }),
+      'usage: 969.6k tokens / 10m limit and 21 / 30 turns',
+    );
+    assert.equal(formatUsage(1276, 1, DEFAULT_BUDGET), 'usage: 1.3k tokens / 50m limit and 1 / 100 turns');
+  });
+
+  it('compacts million-scale token usage to one decimal place', () => {
     assert.equal(
       formatUsage(1_930_000, 1, DEFAULT_BUDGET),
-      'usage: 1.93m tokens / 50m limit and 1 / 100 turns',
+      'usage: 1.9m tokens / 50m limit and 1 / 100 turns',
     );
     assert.equal(formatUsage(2_000_000, 1, DEFAULT_BUDGET), 'usage: 2m tokens / 50m limit and 1 / 100 turns');
   });
 
-  it('compacts billion-scale token usage with a "b" unit', () => {
+  it('compacts billion- and trillion-scale token usage', () => {
     assert.equal(
       formatUsage(2_500_000_000, 1, DEFAULT_BUDGET),
       'usage: 2.5b tokens / 50m limit and 1 / 100 turns',
@@ -503,10 +549,14 @@ describe('formatUsage', () => {
       formatUsage(3_000_000_000, 1, DEFAULT_BUDGET),
       'usage: 3b tokens / 50m limit and 1 / 100 turns',
     );
+    assert.equal(
+      formatUsage(2_500_000_000_000, 1, { tokens: 5_000_000_000_000 }),
+      'usage: 2.5t tokens / 5t limit',
+    );
   });
 
   it('omits the turn part when the budget has no turn limit', () => {
-    assert.equal(formatUsage(1276, 1, { tokens: 50_000 }), 'usage: 1276 tokens / 50,000 limit');
+    assert.equal(formatUsage(1276, 1, { tokens: 50_000 }), 'usage: 1.3k tokens / 50,000 limit');
   });
 
   it('omits the token part when the budget has no token limit', () => {
@@ -604,6 +654,24 @@ describe('RuledInput', () => {
     // visibleWidth, not length: '─' is East-Asian-Width ambiguous, so this is
     // what actually decides whether the rule can wrap onto a second line.
     assert.equal(visibleWidth(lines[0]), 40);
+  });
+
+  it('fills the shared rule according to the consumed token-budget percentage', () => {
+    let progress = 0;
+    const row = new RuledInput(new Input(), () => progress);
+    const rule = () => plain(row.render(100)[0]);
+
+    assert.equal(rule(), '─'.repeat(100));
+    progress = 114_100 / 20_000_000;
+    assert.equal(rule(), '·' + '─'.repeat(99), 'any consumption rounds up to one visible marker');
+    progress = 167_500 / 5_000_000;
+    assert.equal(rule(), '·'.repeat(4) + '─'.repeat(96));
+    progress = 0.5;
+    assert.equal(rule(), '·'.repeat(50) + '─'.repeat(50));
+    progress = 1;
+    assert.equal(rule(), '·'.repeat(100));
+    progress = 2;
+    assert.equal(rule(), '·'.repeat(100), 'consumption beyond the budget stays clamped to full');
   });
 
   it('adds exactly one line and never wraps, at narrow and wide widths', () => {
@@ -1354,10 +1422,33 @@ describe('startAgentSession non-TUI mode', () => {
       req.on('data', (chunk) => { body += chunk; });
       req.on('end', () => {
         requests.push({ path: req.url ?? '', headers: req.headers, body: JSON.parse(body) });
-        const events = [
+        const toolTurn = requests.length === 1;
+        const contentEvents = toolTurn ? [
+          {
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: 'call_budget_status',
+                  type: 'function',
+                  function: {
+                    name: 'bash',
+                    arguments: JSON.stringify({
+                      command: `node -e "process.stdout.write('tool ok')"`,
+                      description: 'Advance to the budgeted status turn',
+                    }),
+                  },
+                }],
+              },
+            }],
+          },
+        ] : [
           { choices: [{ delta: { content: 'one-shot ' } }] },
           { choices: [{ delta: { content: 'freehand ok' } }] },
-          { choices: [{ delta: {}, finish_reason: 'stop' }] },
+        ];
+        const events = [
+          ...contentEvents,
+          { choices: [{ delta: {}, finish_reason: toolTurn ? 'tool_calls' : 'stop' }] },
           {
             choices: [],
             usage: {
@@ -1419,7 +1510,7 @@ describe('startAgentSession non-TUI mode', () => {
       assert.equal(output.join(''), 'one-shot freehand ok\n');
       assert.equal(terminalStarts, 0);
       assert.deepEqual(errors, []);
-      assert.equal(requests.length, 1);
+      assert.equal(requests.length, 2);
       assert.equal(new URL(requests[0].path, 'http://loopback').pathname, '/v1/chat/completions');
       assert.equal(requests[0].headers.authorization, 'Bearer test-key');
       assert.ok(requests[0].headers['x-agent-session-id']);
@@ -1428,6 +1519,8 @@ describe('startAgentSession non-TUI mode', () => {
       assert.match(requests[0].body.messages[0].content, /editable context/);
       assert.equal(requests[0].body.messages.at(-1).content, 'Run this FreeHand task');
       assert.deepEqual(requests[0].body.tools.map((tool: any) => tool.function.name), ['bash']);
+      const status = requests[1].body.messages.find((message: any) => message.content?.startsWith('[harness] turn '));
+      assert.match(status.content, /budget 20000000 tokens \/ 30 turns/);
     } finally {
       ProcessTerminal.prototype.start = originalTerminalStart;
       console.log = originalLog;
