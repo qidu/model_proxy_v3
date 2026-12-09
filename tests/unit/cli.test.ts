@@ -123,7 +123,7 @@ describe('runCli argument handling', () => {
   it('--help exits 0 and documents every command', () => {
     const result = capture(['--help'], envFor(goodPath));
     assert.equal(result.code, 0);
-    for (const command of ['--list-models', '--export-pi-models', '--export-openclaw-providers', '--validate-config', '--version', '--default-model', '--model', '--prompt']) {
+    for (const command of ['--list-models', '--export-pi-models', '--export-openclaw-providers', '--validate-config', '--version', '--default-model', '--model', '--prompt', '--agent-engine']) {
       assert.ok(result.out.includes(command), `help must mention ${command}`);
     }
     assert.ok(result.out.includes('~/.pi/agent/models.json'), 'help must point --export-pi-models at the pi models file');
@@ -217,6 +217,29 @@ describe('extractHeadlessAgentArgs', () => {
     assert.match(extractHeadlessAgentArgs(['--prompt', 'task']).error!, /must be used together/);
     assert.match(
       extractHeadlessAgentArgs(['--model', 'one', '--model', 'two', '--prompt', 'task']).error!,
+      /may only be given once/,
+    );
+  });
+
+  it('extracts the engine for interactive and headless sessions', () => {
+    assert.deepEqual(extractHeadlessAgentArgs(['--agent', '--agent-engine', 'freehand']), {
+      rest: ['--agent'],
+      engine: 'freehand',
+    });
+    assert.deepEqual(extractHeadlessAgentArgs([
+      '--agent-engine', 'pi', '--model', 'smart', '--prompt', 'task',
+    ]), {
+      rest: [],
+      engine: 'pi',
+      options: { model: 'smart', prompt: 'task' },
+    });
+  });
+
+  it('rejects missing, duplicate, and unknown engine values', () => {
+    assert.match(extractHeadlessAgentArgs(['--agent-engine']).error!, /requires a non-empty string value/);
+    assert.match(extractHeadlessAgentArgs(['--agent-engine', 'other']).error!, /must be pi or freehand/);
+    assert.match(
+      extractHeadlessAgentArgs(['--agent-engine', 'pi', '--agent-engine', 'freehand']).error!,
       /may only be given once/,
     );
   });

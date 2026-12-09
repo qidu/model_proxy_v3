@@ -1,11 +1,10 @@
 /**
- * Pi-agent sessions that use model_proxy_v3's own HTTP server as their LLM
- * provider (loopback /v1/messages). AGENT=true starts the interactive flow;
- * --model/--prompt runs one task without a TUI and exits.
+ * Built-in agent sessions that use model_proxy_v3's own HTTP server as their LLM
+ * provider. AGENT=true starts the interactive flow; --model/--prompt runs one task
+ * without a TUI and exits. --agent-engine selects Pi (default) or FreeHand.
  *
- * Interactive flow: pick working directory -> pick model -> verify with "hi, which model
- * and agent are right here?" -> set a budget (tokens or turns) -> state the
- * task -> run -> summarize file changes
+ * Interactive flow: pick working directory -> pick model -> verify with a short prompt
+ * -> set a budget (tokens or turns) -> state the task -> run -> summarize file changes
  * -> prompt for a follow-up task (same agent/budget) until blank/budget hit.
  */
 import { randomUUID } from 'crypto';
@@ -34,7 +33,7 @@ import {
   type MarkdownTheme,
   type DefaultTextStyle,
 } from '@earendil-works/pi-tui';
-import { Agent, BACKGROUND_CONTEXT, loadSkills, formatSkillInvocation, type Skill } from '@earendil-works/pi-agent-core';
+import { BACKGROUND_CONTEXT, loadSkills, formatSkillInvocation, type Skill } from '@earendil-works/pi-agent-core';
 import { NodeExecutionEnv } from '@earendil-works/pi-agent-core/node';
 import { createModels, createProvider, type Model } from '@earendil-works/pi-ai';
 import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messages.lazy';
@@ -46,7 +45,12 @@ import type { Env } from './types/shared.js';
 import type { ProxyConfig } from './utils/config-loader.js';
 import { getConfiguredModelIds, getModelRouteConfig } from './utils/config-loader.js';
 import { PROXY_PROVIDER_ID, buildProxyPiModel, proxyBaseUrlForApi, type ProxyApiType } from './utils/pi-model-catalog.js';
-import { createAgentTools } from './agent-tools.js';
+import {
+  createPiSessionEngine,
+  type AgentEngineKind,
+  type SessionEngine,
+} from './agent-engine.js';
+import { createFreehandSessionEngine } from './freehand-agent.js';
 
 export interface AgentSessionSource {
   env: Env;
@@ -54,6 +58,7 @@ export interface AgentSessionSource {
   port: number;
   model?: string;
   prompt?: string;
+  engine?: AgentEngineKind;
 }
 
 // Dark gray (ANSI 90) wrapper for this session's own status/notice output
@@ -126,7 +131,6 @@ function isTrajectoryLoggingEnabled(): boolean {
   return process.env.TRAJ === 'true' || process.env.TRAJ === '1';
 }
 
-const PROVIDER_ID = PROXY_PROVIDER_ID;
 const SYSTEM_PROMPT_FILENAMES = ['AGENTS.md', 'CLAUDE.md'];
 const DEFAULT_SYSTEM_PROMPT = 'You are a helpful coding assistant.';
 // Explicit end-the-session commands for the follow-up task prompt, alongside
@@ -571,7 +575,7 @@ let toolsUsedNames: string[] = [];
 let pendingToolNames: string[] = [];
 let progressTick = 0;
 let committedForTurn = false;
-let runningAgent: Agent | null = null;
+let runningAgent: SessionEngine | null = null;
 let budgetHit = false;
 let quitRequested = false;
 let tokensUsed = 0;
@@ -822,15 +826,19 @@ export const PROMPT_SPINNER_CHARS = ['⠇', '⠏', '⠋', '⠙', '⠹', '⠸', '
 // and animated while a task runs. Module-level rather than a local of
 // runAgentSession because runAgentTurn, which drives the spinner, is not
 // nested inside it.
-const AGENT_TITLE = 'Agent π in proxy v3';
+let sessionAgentLabel = 'π';
 const IS_STDOUT_TTY = Boolean(process.stdout.isTTY);
+
+function agentTitle(): string {
+  return `Agent ${sessionAgentLabel} in proxy v3`;
+}
 
 /** Write the agent's window title with `glyph` in place of the π. Writes only
  *  on a TTY — when stdout is piped the OSC 0 escape would be logged as
  *  garbage. */
 function writeAgentTitle(glyph: string): void {
   if (!IS_STDOUT_TTY) return;
-  process.stdout.write(`\x1b]0;${AGENT_TITLE.replace('π', glyph)}\x07`);
+  process.stdout.write(`\x1b]0;${sessionAgentLabel === 'π' ? agentTitle().replace('π', glyph) : agentTitle()}\x07`);
 }
 
 /** Hand the window title back to the shell default (empty OSC 0) */
@@ -889,8 +897,8 @@ function toggleSteerMode(): void {
     ? agentInputPrompt(steerMode, PROMPT_SPINNER_CHARS[spinnerTick % PROMPT_SPINNER_CHARS.length])
     : agentInputPrompt(steerMode, null, inputHasShellPrefix()));
   setProxyLogRow(proxyLogLine, steerMode
-    ? '[π] steer mode on — input joins the running turn after its current step (ctrl-s back to follow-up)'
-    : '[π] follow-up mode — input waits for the agent to finish before running');
+    ? `[${sessionAgentLabel}] steer mode on — input joins the running turn after its current step (ctrl-s back to follow-up)`
+    : `[${sessionAgentLabel}] follow-up mode — input waits for the agent to finish before running`);
   requestRender();
 }
 
@@ -963,7 +971,7 @@ function buildStatusLine(): string {
   const dots = pendingToolNames.length > 0 ? ` ${'.'.repeat(progressTick + 1)}` : '';
   const parts = [skillsList, toolsList].filter((p) => p !== '').join(' | ');
   const suffix = parts !== '' ? ` ${parts}` : '';
-  return dim(`(π ${skillsUsed} skills, ${toolsUsed} tools, ${resultsReceived} results)${suffix}${dots}`);
+  return dim(`(${sessionAgentLabel} ${skillsUsed} skills, ${toolsUsed} tools, ${resultsReceived} results)${suffix}${dots}`);
 }
 
 /** Update the status bar with current stats */
@@ -995,7 +1003,7 @@ function handleInputSubmit(value: string): void {
   // unblocks the pending next-task wait.
   if (QUIT_COMMANDS.has(value.trim().toLowerCase())) {
     quitRequested = true;
-    const quitMsg = new Markdown(dim('[π quit] exiting agent loop'), 1, 1, currentTheme, dimStyle);
+    const quitMsg = new Markdown(dim(`[${sessionAgentLabel} quit] exiting agent loop`), 1, 1, currentTheme, dimStyle);
     conversationArea.addChild(quitMsg);
     requestRender();
     if (isAgentRunning) {
@@ -1010,7 +1018,7 @@ function handleInputSubmit(value: string): void {
     // Mid-run: steer mode injects after the agent's current turn, inside the
     // running task; follow-up mode (the default) waits until the agent would
     // otherwise stop. Both are plain user messages to the model.
-    const message = { role: 'user' as const, content: value, timestamp: Date.now() };
+    const message = value;
     if (steerMode) {
       runningAgent?.steer(message);
     } else {
@@ -1048,11 +1056,16 @@ async function runAgentTurn(task: string, taskLabel: string = task): Promise<voi
   updateStatusBar();
   requestRender();
 
+  let engineError: string | undefined;
+  const unsubscribe = runningAgent!.subscribe((event) => {
+    if (event.type === 'agent_end') engineError = event.error;
+  });
   try {
     await runningAgent!.prompt(task);
     while (!budgetHit && !quitRequested && runningAgent!.hasQueuedMessages()) {
       await runningAgent!.continue();
     }
+    if (engineError) throw new Error(engineError);
   } catch (err) {
     // A quit aborts the in-flight request on purpose, so that rejection is not
     // an error to report — the `[π quit]` line already says why the turn ended.
@@ -1062,6 +1075,7 @@ async function runAgentTurn(task: string, taskLabel: string = task): Promise<voi
       requestRender();
     }
   } finally {
+    unsubscribe();
     isAgentRunning = false;
     stopTuiSpinner();
     // Task settled: put the static `>` prefix back on its line.
@@ -1107,7 +1121,7 @@ async function resolveWorkDir(input: string): Promise<{ dir: string; fallbackNot
   };
 }
 
-async function loadSystemPrompt(workDir: string): Promise<string> {
+async function loadProjectInstructions(workDir: string): Promise<string> {
   for (const filename of SYSTEM_PROMPT_FILENAMES) {
     try {
       const content = await readFile(join(workDir, filename), 'utf-8');
@@ -1116,7 +1130,11 @@ async function loadSystemPrompt(workDir: string): Promise<string> {
       // not found / unreadable — try next filename
     }
   }
-  return DEFAULT_SYSTEM_PROMPT;
+  return '';
+}
+
+async function loadSystemPrompt(workDir: string): Promise<string> {
+  return await loadProjectInstructions(workDir) || DEFAULT_SYSTEM_PROMPT;
 }
 
 // The `skills` CLI's own lock file, recording where each skill installed
@@ -1508,7 +1526,7 @@ async function writeAgentOutput(text: string): Promise<void> {
   });
 }
 
-async function runHeadlessAgentTask(agent: Agent, prompt: string, budget: Budget): Promise<void> {
+async function runHeadlessAgentTask(agent: SessionEngine, prompt: string, budget: Budget): Promise<void> {
   let hasText = false;
   let endsWithNewline = true;
   let turns = 0;
@@ -1517,28 +1535,24 @@ async function runHeadlessAgentTask(agent: Agent, prompt: string, budget: Budget
   let agentError: string | undefined;
 
   const unsubscribe = agent.subscribe(async (event) => {
-    if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
-      const delta = event.assistantMessageEvent.delta;
+    if (event.type === 'text_delta') {
+      const delta = event.delta;
       if (delta.trim()) hasText = true;
       endsWithNewline = delta.endsWith('\n');
       await writeAgentOutput(delta);
     }
     if (event.type === 'turn_end') {
       turns += 1;
-      const message = event.message as { role?: string; usage?: { input: number; output: number; cacheRead: number; cacheWrite: number } };
-      if (message.role === 'assistant' && message.usage) {
-        tokens += message.usage.input + message.usage.output + message.usage.cacheRead + message.usage.cacheWrite;
+      if (event.usage) {
+        tokens += event.usage.input + event.usage.output + event.usage.cacheRead + event.usage.cacheWrite;
       }
       if ((budget.turns !== undefined && turns >= budget.turns) || (budget.tokens !== undefined && tokens >= budget.tokens)) {
         budgetReached = true;
         agent.abort();
       }
     }
-    if (event.type === 'agent_end') {
-      const last = agent.state.messages[agent.state.messages.length - 1] as { role?: string; stopReason?: string; errorMessage?: string } | undefined;
-      if (last?.role === 'assistant' && last.stopReason === 'error') {
-        agentError = last.errorMessage ?? 'unknown agent error';
-      }
+    if (event.type === 'agent_end' && event.error) {
+      agentError = event.error;
     }
   });
 
@@ -1622,6 +1636,12 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
   if (headless && (!source.model?.trim() || !source.prompt?.trim())) {
     throw new Error('Non-TUI agent mode requires non-empty --model and --prompt values.');
   }
+  const requestedEngine = source.engine ?? env.AGENT_ENGINE ?? 'pi';
+  if (requestedEngine !== 'pi' && requestedEngine !== 'freehand') {
+    throw new Error(`Unknown agent engine "${requestedEngine}". Expected pi or freehand.`);
+  }
+  const engineKind: AgentEngineKind = requestedEngine;
+  sessionAgentLabel = engineKind === 'freehand' ? 'FreeHand' : 'π';
   const sessionId = randomUUID();
 
     // Label the terminal window with the agent's own identity so it's
@@ -1635,16 +1655,14 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
   // prompt, missing API key) skip the restore on purpose — the process
   // is still the proxy server and there is nothing to hand back.
   if (IS_STDOUT_TTY) {
-    process.stdout.write(`\x1b]0;${AGENT_TITLE}\x07`);
+    process.stdout.write(`\x1b]0;${agentTitle()}\x07`);
   }
 
-  // No OS-level sandbox: the bash tool runs commands via a plain `/bin/sh -c`
-  // child process with this user's full privileges (see README "Tool safety
-  // limits") — pi-agent-core itself provides no sandboxing either. Only the
-  // path-confinement/denylist checks in agent-tools.ts apply, and those are
-  // raw string/regex matching, not enforced by the OS. Printed unconditionally
-  // at session start so this is visible before any prompt (Rule 8: fail loud).
-  console.log('[WARN] No OS-level sandbox — bash/write_file run with this user\'s full privileges,')
+  // No OS-level sandbox: shell tools run child processes with this user's full
+  // privileges. Only the path-confinement/denylist checks in agent-tools.ts and
+  // freehand-tools.ts apply, and those are raw string/regex matching, not enforced
+  // by the OS. Print this before any prompt (Rule 8: fail loud).
+  console.log(`[WARN] No OS-level sandbox — ${engineKind === 'pi' ? 'bash/write_file' : 'bash'} run with this user's full privileges,`)
   console.log(dim('confined only by this session\'s own path/command checks (see README "Tool safety limits").'));
 
   const dirInputRaw = headless ? process.cwd() : await promptText('\nWorking directory (default: current dir):', process.cwd());
@@ -1657,9 +1675,10 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
   if (fallbackNotice) {
     console.log(dim(fallbackNotice));
   }
-  const baseSystemPrompt = await loadSystemPrompt(workDir);
-  if (!headless) console.log(dim('[proxy] checking global/project skills...'));
-  const skillCandidates = headless ? [] : await gatherSkillCandidates(workDir);
+  const projectInstructions = engineKind === 'freehand' ? await loadProjectInstructions(workDir) : '';
+  const baseSystemPrompt = engineKind === 'pi' ? await loadSystemPrompt(workDir) : '';
+  if (!headless && engineKind === 'pi') console.log(dim('[proxy] checking global/project skills...'));
+  const skillCandidates = headless || engineKind === 'freehand' ? [] : await gatherSkillCandidates(workDir);
   let startupSkills = '';
   // skillsUsed/selected are module-scope (updateStatusBar renders them in the
   // TUI status bar) — reset, don't redeclare. Redeclaring shadowed them and
@@ -1680,14 +1699,17 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
   }
   const systemPrompt = startupSkills ? `${baseSystemPrompt}\n\n${startupSkills}` : baseSystemPrompt;
 
-  // npx has to resolve the "skills" package even when it's installed locally,
-  // which can take a few seconds with no output of its own — print a notice
-  // first so this doesn't look like a silent hang (Rule 8).
-  console.log(dim('[proxy] checking "skills" CLI...'));
-  const skillsCliAvailable = await probeSkillsCli(workDir);
-  if (!skillsCliAvailable) {
-    console.log(dim('[WARN] "skills" CLI not found (npx skills --version failed) — find_skill/add_skill tools disabled for this session.'));
-    console.log(dim('       To enable them: run `npm install skills`, then verify with `npx skills find <query>`.'));
+  let skillsCliAvailable = false;
+  if (engineKind === 'pi') {
+    // npx has to resolve the "skills" package even when it's installed locally,
+    // which can take a few seconds with no output of its own — print a notice
+    // first so this doesn't look like a silent hang (Rule 8).
+    console.log(dim('[proxy] checking "skills" CLI...'));
+    skillsCliAvailable = await probeSkillsCli(workDir);
+    if (!skillsCliAvailable) {
+      console.log(dim('[WARN] "skills" CLI not found (npx skills --version failed) — find_skill/add_skill tools disabled for this session.'));
+      console.log(dim('       To enable them: run `npm install skills`, then verify with `npx skills find <query>`.'));
+    }
   }
 
   const config = await loadConfig();
@@ -1698,7 +1720,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
     return;
   }
 
-  // Resolve a key to auth the loopback /v1/messages call with. Without a key,
+  // Resolve a key to authenticate the loopback model call. Without a key,
   // every verification attempt 401s from the proxy's own auth check
   // (src/index.ts) no matter which model is picked, which previously showed up
   // as an unexplained infinite "pick a different model" loop (Rule 8: fail loud
@@ -1726,11 +1748,11 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
   const hasAnyKey = !!(env.PROXY_CLIENT_API_KEY || defaultApiKey || defaultAgentKey
     || aliases.some((alias) => routeApiKeyFor(alias)));
   if (!hasAnyKey && !devNoKey) {
-    const message = 'Cannot start an agent session: no client API key available to authenticate the loopback /v1/messages call. Set PROXY_CLIENT_API_KEY, configure an api_key on the model or [models.default] in proxy_config.toml, or set DEV_NO_KEY=true.';
+    const message = 'Cannot start an agent session: no client API key available to authenticate the loopback model call. Set PROXY_CLIENT_API_KEY, configure an api_key on the model or [models.default] in proxy_config.toml, or set DEV_NO_KEY=true.';
     if (headless) throw new Error(message);
     console.error(
-      '[proxy] Cannot start an agent session: no client API key available to authenticate the loopback\n' +
-        dim(' /v1/messages call. Set PROXY_CLIENT_API_KEY, configure an api_key on the model or\n') +
+      '[proxy] Cannot start an agent session: no client API key available to authenticate the loopback model call\n' +
+        dim(' Set PROXY_CLIENT_API_KEY, configure an api_key on the model or\n') +
         dim(' [models.default] in proxy_config.toml, or set DEV_NO_KEY=true. Aborting agent session.'),
     );
     return;
@@ -1773,8 +1795,31 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
   });
   models.setProvider(provider);
 
+  const buildSessionEngine = async (alias: string, api: ProxyApiType): Promise<SessionEngine> => {
+    if (engineKind === 'freehand') {
+      return createFreehandSessionEngine({
+        model: alias,
+        baseUrl: proxyBaseUrlForApi(port, 'openai-completions'),
+        sessionId,
+        workDir,
+        getApiKey: resolveClientApiKey,
+        projectInstructions,
+      });
+    }
+    const sessionModels = createModels();
+    sessionModels.setProvider(provider);
+    return createPiSessionEngine({
+      systemPrompt,
+      model: buildSelfModel(alias, port, sessionId, api),
+      streamFn: sessionModels.streamSimple.bind(sessionModels),
+      sessionId,
+      workDir,
+      skillsCliAvailable,
+    });
+  };
+
   // The verification round-trip only needs to prove the loopback call reaches
-  // upstream and comes back non-empty — it is not a task. The candidate Agent
+  // upstream and comes back non-empty — it is not a task. The candidate engine
   // carries the full system prompt and tool set, so an open-ended question
   // ("which model are you?") gets treated as real work and the model starts
   // exploring the working directory instead of answering, which is slow and
@@ -1785,7 +1830,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
   const VERIFY_PROMPT = 'Reply "ok". Do not use tools.';
 
   let selectedAlias: string | null = null;
-  let agent: Agent | null = null;
+  let agent: SessionEngine | null = null;
 
   while (!selectedAlias) {
     const choice = headless ? source.model! : await pickFromList(
@@ -1802,35 +1847,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
       continue;
     }
     activeAlias = choice;
-    const model = models.getModel(PROVIDER_ID, choice);
-    if (!model) {
-      console.error(`[proxy] Internal error: model "${choice}" not found on provider after selection.`);
-      continue;
-    }
-
-    // candidateRef lets the skill tools reach the live Agent's system prompt
-    // (agent.state.systemPrompt) even though tools must be built before the
-    // Agent that will hold them is constructed.
-    const candidateRef: { current: Agent | null } = { current: null };
-    const candidate = new Agent({
-      initialState: {
-        systemPrompt,
-        model,
-        tools: createAgentTools(workDir, {
-          skillsCliAvailable,
-          appendSystemPrompt: (instructions: string) => {
-            const agent = candidateRef.current!;
-            agent.state.messages = [
-              ...agent.state.messages,
-              { role: 'system', content: instructions, timestamp: Date.now() },
-            ];
-          },
-        }),
-      },
-      streamFn: models.streamSimple.bind(models),
-      sessionId,
-    });
-    candidateRef.current = candidate;
+    const candidate = await buildSessionEngine(choice, 'anthropic-messages');
 
     if (headless) {
       selectedAlias = choice;
@@ -1862,16 +1879,13 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
       if (IS_STDOUT_TTY) process.stdout.write('\r\x1b[K');
     };
     const unsubscribe = candidate.subscribe((event) => {
-      if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
-        replyText += event.assistantMessageEvent.delta;
+      if (event.type === 'text_delta') {
+        replyText += event.delta;
       }
-      if (event.type === 'agent_end') {
-        const last = candidate.state.messages[candidate.state.messages.length - 1] as { role?: string; stopReason?: string; errorMessage?: string } | undefined;
-        if (last?.role === 'assistant' && last.stopReason === 'error') {
-          sawError = true;
-          stopVerifyProgress();
-          console.error(`[proxy] verifying failed: ${last.errorMessage ?? 'unknown error'}`);
-        }
+      if (event.type === 'agent_end' && event.error) {
+        sawError = true;
+        stopVerifyProgress();
+        console.error(`[proxy] verifying failed: ${event.error}`);
       }
     });
     try {
@@ -1900,7 +1914,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
   if (!agent) return; // unreachable, satisfies TS narrowing
 
   // -- Endpoint schema (API type) picker --
-  let selectedApi: ProxyApiType = 'anthropic-messages';
+  let selectedApi: ProxyApiType = engineKind === 'freehand' ? 'openai-completions' : 'anthropic-messages';
   const apiChoices = [
     { value: 'anthropic-messages' as ProxyApiType, label: 'Anthropic Messages', description: 'Default: /v1/messages (Claude format)' },
     { value: 'openai-completions' as ProxyApiType, label: 'OpenAI Completions', description: '/v1/chat/completions (OpenAI chat format)' },
@@ -1908,7 +1922,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
     { value: 'open-responses' as ProxyApiType, label: 'Open Responses', description: '/v1/responses (Open Responses spec)' },
     { value: 'google-generative-ai' as ProxyApiType, label: 'Google Generative AI', description: '/v1beta/models/{model}:generateContent (Gemini format)' },
   ];
-  const apiChoice = headless ? null : await pickFromList(
+  const apiChoice = headless || engineKind === 'freehand' ? null : await pickFromList(
     `\nSelect endpoint schema for ${selectedAlias} (default: Anthropic Messages):`,
     apiChoices,
   ) as ProxyApiType | null;
@@ -1917,39 +1931,14 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
   }
   if (!headless) console.log(dim(`[proxy] using endpoint schema: ${selectedApi}`));
 
-  // Build the selected endpoint's model while retaining the same session ID.
-  const sessionModel = buildSelfModel(selectedAlias, port, sessionId, selectedApi);
-  models.setProvider(provider); // ensure provider is still registered
-  const sessionModels = createModels();
-  sessionModels.setProvider(provider);
-
-  // Create new agent with the selected API model
-  const candidateRef: { current: Agent | null } = { current: null };
-  agent = new Agent({
-    initialState: {
-      systemPrompt,
-      model: sessionModel,
-      tools: createAgentTools(workDir, {
-        skillsCliAvailable,
-        appendSystemPrompt: (instructions: string) => {
-          const ag = candidateRef.current!;
-          ag.state.messages = [
-            ...ag.state.messages,
-            { role: 'system', content: instructions, timestamp: Date.now() },
-          ];
-        },
-      }),
-    },
-    streamFn: sessionModels.streamSimple.bind(sessionModels),
-    sessionId,
-  });
-  candidateRef.current = agent;
+  // Create a clean engine after verification, retaining the same session ID.
+  agent = await buildSessionEngine(selectedAlias, selectedApi);
 
   // -- Budget prompt --
   let budget: Budget | null = headless ? DEFAULT_BUDGET : null;
   while (!budget) {
     const raw = await promptText(
-      `\n[π budget] Set task budget (e.g. 1000000 or 1m for tokens, e.g. 40 for turns), /quit or /exit to end.\nOr leave blank as DEFAULT budget (${formatBudget(DEFAULT_BUDGET)}):`,
+      `\n[${sessionAgentLabel} budget] Set task budget (e.g. 1000000 or 1m for tokens, e.g. 40 for turns), /quit or /exit to end.\nOr leave blank as DEFAULT budget (${formatBudget(DEFAULT_BUDGET)}):`,
       BUDGET_PROMPT_DEFAULT,
     );
     if (raw === null || QUIT_COMMANDS.has(raw.trim().toLowerCase())) {
@@ -1968,7 +1957,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
     }
     budget = parseBudget(raw);
     if (!budget) {
-      console.error(`[π budget] Could not parse "${raw}" — enter a bare integer for turns (e.g. 20) or a k/m-suffixed value for tokens (e.g. 50k), or leave blank for the default.`);
+      console.error(`[${sessionAgentLabel} budget] Could not parse "${raw}" — enter a bare integer for turns (e.g. 20) or a k/m-suffixed value for tokens (e.g. 50k), or leave blank for the default.`);
     }
   }
   if (headless) {
@@ -1990,17 +1979,9 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
   // traffic logging is unaffected once the session ends.
 
   // -- Budget enforcement --
-  // The Agent class does not forward shouldStopAfterTurn to the underlying
-  // loop (that field only exists on AgentLoopConfig, consumed by the
-  // low-level agentLoop()/runAgentLoop() functions — confirmed by reading
-  // Agent.createLoopConfig() in dist/agent.js, which never includes it).
-  // So budget enforcement here uses the Agent class's actual control
-  // surface: turn_end subscribers are awaited before the loop starts
-  // another LLM call, so calling agent.abort() from one stops the run
-  // gracefully after the current turn — the same "stop after this turn"
-  // semantics shouldStopAfterTurn documents, via abort() instead. Usage
-  // accumulates across follow-up tasks in the loop below (not reset per
-  // task) — the budget is for the whole session, same as the original design.
+  // Both engines await turn_end subscribers before another model call, so
+  // aborting there stops gracefully after the current turn. Usage accumulates
+  // across follow-up tasks: the budget belongs to the whole session, not one task.
   // turnsUsed/tokensUsed/toolsUsed/resultsReceived are module-scope:
   // updateStatusBar (the TUI status bar) reads them on every tool event, so
   // this function assigns them — zeroed once in the init block below —
@@ -2095,7 +2076,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
   progressTick = 0;
 
   const unsubscribeBudget = runningAgent.subscribe((event) => {
-    if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
+    if (event.type === 'text_delta') {
       // First text delta after the process log: create/update the assistant message component.
       // No defaultTextStyle: the model's reply is the one thing in the transcript
       // that should read at normal brightness, so it stays in the terminal's
@@ -2110,7 +2091,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
       // Append delta to the current assistant message
       if (currentAssistantMessage) {
         // Track content separately since Markdown doesn't expose it
-        currentAssistantMessageContent += event.assistantMessageEvent.delta;
+        currentAssistantMessageContent += event.delta;
         // trimStart on the display copy only, so the accumulator keeps raw deltas.
         // A reply opening with 4+ spaces would be parsed as a Markdown indented
         // code block, and leading blank lines render as blank rows.
@@ -2139,9 +2120,8 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
     }
     if (event.type === 'turn_end') {
       turnsUsed += 1;
-      const msg = event.message as { role?: string; usage?: { input: number; output: number; cacheRead: number; cacheWrite: number } };
-      if (msg.role === 'assistant' && msg.usage) {
-        tokensUsed += msg.usage.input + msg.usage.output + msg.usage.cacheRead + msg.usage.cacheWrite;
+      if (event.usage) {
+        tokensUsed += event.usage.input + event.usage.output + event.usage.cacheRead + event.usage.cacheWrite;
       }
       const exceeded =
         (budget!.turns !== undefined && turnsUsed >= budget!.turns) ||
@@ -2185,7 +2165,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
         continue;
       }
       // Show shell command in conversation
-      const shellMsg = new Markdown(dim(`[π shell] running: ${cmd}`), 0, 1, currentTheme, dimStyle);
+      const shellMsg = new Markdown(dim(`[${sessionAgentLabel} shell] running: ${cmd}`), 0, 1, currentTheme, dimStyle);
       conversationArea.addChild(shellMsg);
       requestRender();
       try {
@@ -2194,7 +2174,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
         // indented code block, so output that starts indented would otherwise
         // render inside ``` fences, and leading blank lines render as blank rows.
         const output = [result.stdout, result.stderr].filter(Boolean).join('\n').trim();
-        const exitMsg = new Markdown(dim(`[π shell] exit code: ${result.code}`), 0, 1, currentTheme, dimStyle);
+        const exitMsg = new Markdown(dim(`[${sessionAgentLabel} shell] exit code: ${result.code}`), 0, 1, currentTheme, dimStyle);
         conversationArea.addChild(exitMsg);
         if (output) {
           conversationArea.addChild(shellOutputComponent(output));
@@ -2206,7 +2186,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
           nextTaskResolver = resolve;
         });
       } catch (err) {
-        const errMsg = new Markdown(dim(`[π shell] error: ${(err as Error).message}`), 0, 1, currentTheme, errorStyle);
+        const errMsg = new Markdown(dim(`[${sessionAgentLabel} shell] error: ${(err as Error).message}`), 0, 1, currentTheme, errorStyle);
         conversationArea.addChild(errMsg);
         requestRender();
         task = await new Promise<string | null>((resolve) => {
@@ -2220,7 +2200,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
       task = shellOutputs.join('\n\n') + '\n\n' + task;
     } else if (shellOutputs.length > 0 && (!task || !task.trim())) {
       // User entered nothing after shell commands: skip turn
-      const skipMsg = new Markdown(dim('[π shell] no task input — skipping turn'), 1, 1, currentTheme, dimStyle);
+      const skipMsg = new Markdown(dim(`[${sessionAgentLabel} shell] no task input — skipping turn`), 1, 1, currentTheme, dimStyle);
       conversationArea.addChild(skipMsg);
       requestRender();
       task = await new Promise<string | null>((resolve) => {
@@ -2248,7 +2228,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
           ].filter(Boolean).join(' | ');
 
       const summaryMsg = new Markdown(
-        dim(`\n[π ${budgetHit ? 'Budget reached' : quitRequested ? 'quit requested' : 'task done'} (${formatUsage(tokensUsed, turnsUsed, budget)})]\n`) +
+        dim(`\n[${sessionAgentLabel} ${budgetHit ? 'Budget reached' : quitRequested ? 'quit requested' : 'task done'} (${formatUsage(tokensUsed, turnsUsed, budget)})]\n`) +
         changeSummary,
         0, 1, currentTheme, dimStyle
       );
@@ -2266,7 +2246,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
         // Budget enforcement stops the agent, not the session — require an
         // explicit acknowledgment before exiting so this reads as a deliberate
         // stop, not a hang (Rule 8: fail loud, don't just trail off).
-        const ackMsg = new Markdown(dim('\n[π budget] reached — press enter or type /q to exit:'), 1, 1, currentTheme, dimStyle);
+        const ackMsg = new Markdown(dim(`\n[${sessionAgentLabel} budget] reached — press enter or type /q to exit:`), 1, 1, currentTheme, dimStyle);
         conversationArea.addChild(ackMsg);
         requestRender();
         // Wait for acknowledgment
@@ -2298,7 +2278,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
           });
           continue;
         }
-        const shellMsg = new Markdown(dim(`[π shell] running: ${cmd}`), 0, 1, currentTheme, dimStyle);
+        const shellMsg = new Markdown(dim(`[${sessionAgentLabel} shell] running: ${cmd}`), 0, 1, currentTheme, dimStyle);
         conversationArea.addChild(shellMsg);
         requestRender();
         try {
@@ -2306,7 +2286,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
           // Trimmed once, at the source — see the matching comment in the first
           // shell loop above.
           const output = [result.stdout, result.stderr].filter(Boolean).join('\n').trim();
-          const exitMsg = new Markdown(dim(`[π shell] exit code: ${result.code}`), 0, 1, currentTheme, dimStyle);
+          const exitMsg = new Markdown(dim(`[${sessionAgentLabel} shell] exit code: ${result.code}`), 0, 1, currentTheme, dimStyle);
           conversationArea.addChild(exitMsg);
           if (output) {
             conversationArea.addChild(shellOutputComponent(output));
@@ -2317,7 +2297,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
             nextTaskResolver = resolve;
           });
         } catch (err) {
-          const errMsg = new Markdown(dim(`[π shell] error: ${(err as Error).message}`), 0, 1, currentTheme, errorStyle);
+          const errMsg = new Markdown(dim(`[${sessionAgentLabel} shell] error: ${(err as Error).message}`), 0, 1, currentTheme, errorStyle);
           conversationArea.addChild(errMsg);
           requestRender();
           task = await new Promise<string | null>((resolve) => {
@@ -2331,7 +2311,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
         task = shellOutputs.join('\n\n') + '\n\n' + task;
       } else if (!quitRequested && shellOutputs.length > 0 && (!task || !task.trim())) {
         // User entered nothing after shell commands: skip turn
-        const skipMsg = new Markdown(dim('[π shell] no task input — skipping turn'), 1, 1, currentTheme, dimStyle);
+        const skipMsg = new Markdown(dim(`[${sessionAgentLabel} shell] no task input — skipping turn`), 1, 1, currentTheme, dimStyle);
         conversationArea.addChild(skipMsg);
         requestRender();
         task = await new Promise<string | null>((resolve) => {
@@ -2344,7 +2324,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
     // path already prints its own "Budget reached" acknowledgment above, and
     // the session ended on its own terms rather than because the user asked.
     if (!budgetHit) {
-      const byeMsg = new Markdown(dim('π: bye!'), 1, 1, currentTheme, dimStyle);
+      const byeMsg = new Markdown(dim(`${sessionAgentLabel}: bye!`), 1, 1, currentTheme, dimStyle);
       conversationArea.addChild(byeMsg);
       requestRender();
       clearAgentTitle();

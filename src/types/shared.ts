@@ -170,10 +170,13 @@ export interface Env {
 
     /**
      * Interactive agent mode (agent-session.ts). Set to "true" or "1" to launch
-     * an interactive pi-agent session using the proxy's own /v1/messages endpoint.
+     * an interactive session using the proxy's own loopback model endpoints.
      * When set, a default PROXY_CLIENT_API_KEY is supplied if not explicitly set.
      */
     AGENT?: string;
+
+    /** Agent implementation used by interactive and headless agent sessions. Defaults to pi. */
+    AGENT_ENGINE?: string;
 
     /**
      * Base URL of the OPF privacy-filter sidecar, e.g. "http://127.0.0.1:8799".

@@ -1334,4 +1334,111 @@ describe('startAgentSession non-TUI mode', () => {
       });
     }
   });
+
+  it('runs a FreeHand task over OpenAI Completions with only the bash tool', { timeout: 5000 }, async () => {
+    const { createServer } = await import('node:http');
+    const { ProcessTerminal } = await import('@earendil-works/pi-tui');
+    const originalLog = console.log;
+    const originalError = console.error;
+    const originalWrite = process.stdout.write;
+    const originalTerminalStart = ProcessTerminal.prototype.start;
+    const originalTraj = process.env.TRAJ;
+    const errors: string[] = [];
+    const output: string[] = [];
+    const requests: Array<{ path: string; headers: any; body: any }> = [];
+    let terminalStarts = 0;
+
+    const upstream = createServer((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        requests.push({ path: req.url ?? '', headers: req.headers, body: JSON.parse(body) });
+        const events = [
+          { choices: [{ delta: { content: 'one-shot ' } }] },
+          { choices: [{ delta: { content: 'freehand ok' } }] },
+          { choices: [{ delta: {}, finish_reason: 'stop' }] },
+          {
+            choices: [],
+            usage: {
+              prompt_tokens: 10,
+              completion_tokens: 3,
+              prompt_tokens_details: { cached_tokens: 1, cache_write_tokens: 0 },
+            },
+          },
+        ];
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(`${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('')}data: [DONE]\n\n`);
+      });
+    });
+    await new Promise<void>((resolveListen) => upstream.listen(0, '127.0.0.1', resolveListen));
+    const address = upstream.address();
+    assert.ok(address && typeof address === 'object');
+
+    console.log = () => {};
+    console.error = (...args: unknown[]) => errors.push(args.map(String).join(' '));
+    process.stdout.write = ((chunk: unknown, ...args: unknown[]) => {
+      if (chunk === 'one-shot ' || chunk === 'freehand ok' || chunk === '\n') {
+        output.push(chunk);
+        const callback = args.find((arg): arg is (error?: Error | null) => void => typeof arg === 'function');
+        callback?.();
+        return true;
+      }
+      return (originalWrite as (this: NodeJS.WriteStream, value: unknown, ...rest: unknown[]) => boolean).call(
+        process.stdout,
+        chunk,
+        ...args,
+      );
+    }) as typeof process.stdout.write;
+    ProcessTerminal.prototype.start = function () {
+      terminalStarts += 1;
+      throw new Error('non-TUI FreeHand mode must not start a terminal');
+    };
+    process.env.TRAJ = '0';
+
+    try {
+      const { startAgentSession } = await import('../../src/agent-session.js');
+      await startAgentSession({
+        env: {},
+        port: address.port,
+        model: 'sample',
+        prompt: 'Run this FreeHand task',
+        engine: 'freehand',
+        loadConfig: async () => ({
+          models: {
+            default: {
+              base_url: 'http://127.0.0.1:1',
+              upstream_mode: 'anthropic-messages',
+              api_key: 'test-key',
+              sample: { target: 'sample-upstream' },
+            },
+          },
+        }),
+      });
+
+      assert.equal(output.join(''), 'one-shot freehand ok\n');
+      assert.equal(terminalStarts, 0);
+      assert.deepEqual(errors, []);
+      assert.equal(requests.length, 1);
+      assert.equal(new URL(requests[0].path, 'http://loopback').pathname, '/v1/chat/completions');
+      assert.equal(requests[0].headers.authorization, 'Bearer test-key');
+      assert.ok(requests[0].headers['x-agent-session-id']);
+      assert.equal(requests[0].body.model, 'sample');
+      assert.equal(requests[0].body.messages[0].role, 'system');
+      assert.match(requests[0].body.messages[0].content, /editable context/);
+      assert.equal(requests[0].body.messages.at(-1).content, 'Run this FreeHand task');
+      assert.deepEqual(requests[0].body.tools.map((tool: any) => tool.function.name), ['bash']);
+    } finally {
+      ProcessTerminal.prototype.start = originalTerminalStart;
+      console.log = originalLog;
+      console.error = originalError;
+      process.stdout.write = originalWrite;
+      if (originalTraj === undefined) delete process.env.TRAJ;
+      else process.env.TRAJ = originalTraj;
+      await new Promise<void>((resolveClose, rejectClose) => {
+        upstream.close((error) => error ? rejectClose(error) : resolveClose());
+        upstream.closeAllConnections();
+      });
+    }
+  });
 });

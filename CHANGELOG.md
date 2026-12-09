@@ -5,6 +5,10 @@ Historical changes to `model_proxy_v3`. For current usage documentation, see
 
 ## Latest Changes
 
+### feat(agent): add an optional Node FreeHand engine
+
+Interactive `--agent` sessions and one-shot `--model <id> --prompt <text>` tasks now accept `--agent-engine pi|freehand` or `AGENT_ENGINE=pi|freehand`; Pi remains the default. The new FreeHand v1 engine is a Node behavioral port that uses loopback OpenAI Chat Completions, one `bash` tool with model-set timeouts, sequential tool execution, bounded retries, cancellation, session budgets, follow-up tasks, and turn-boundary steering. Its private temporary session contains an editable provider-native `transcript.json`; malformed edits retain the previous context, and API-rejected edits restore the last accepted transcript. FreeHand requires no Python installation or additional package, skips Pi skills and the endpoint-schema picker, and shares the existing TUI, loopback authentication, usage accounting, and stable trajectory session IDs.
+
 ### feat(dashboard): add connection details to the model-entry wizard
 
 The category-level **Add model entry** wizard now uses two steps. The first collects the local model id, target model id, optional base URL, and upstream mode; the second accepts an optional API key and selections from the configured `[transforms.*]` sets. Entries save through the model-target mutation endpoint, preserving existing keys and unrelated model settings.

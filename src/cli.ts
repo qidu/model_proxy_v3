@@ -13,6 +13,7 @@
 
 import { readFileSync } from 'fs';
 import type { Env } from './types/shared.js';
+import type { AgentEngineKind } from './agent-engine.js';
 import {
   getConfiguredModelIds,
   getModelNamesInConfig,
@@ -51,6 +52,8 @@ Modes:
                                and takes precedence over --tui.
   --model <id> --prompt <text> Run one agent task in the current directory without
                                a TUI, print the assistant reply, and exit.
+  --agent-engine <pi|freehand>  Select the agent implementation (default: pi;
+                               same as AGENT_ENGINE). FreeHand uses OpenAI Completions.
   --dashboard                  Persist token stats to model_proxy_tokens.jsonl and
                                restore them at startup (same as DASHBOARD=true).
                                Implied by --tui and --agent; composes with any mode.
@@ -88,16 +91,18 @@ export interface HeadlessAgentOptions {
 export function extractHeadlessAgentArgs(argv: string[]): {
   rest: string[];
   options?: HeadlessAgentOptions;
+  engine?: AgentEngineKind;
   error?: string;
 } {
   const rest: string[] = [];
   let model: string | undefined;
   let prompt: string | undefined;
+  let engine: AgentEngineKind | undefined;
   let error: string | undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg !== '--model' && arg !== '--prompt') {
+    if (arg !== '--model' && arg !== '--prompt' && arg !== '--agent-engine') {
       rest.push(arg);
       continue;
     }
@@ -109,9 +114,16 @@ export function extractHeadlessAgentArgs(argv: string[]): {
     if (arg === '--model') {
       if (model !== undefined) error ??= '--model may only be given once';
       model = value;
-    } else {
+    } else if (arg === '--prompt') {
       if (prompt !== undefined) error ??= '--prompt may only be given once';
       prompt = value;
+    } else {
+      if (engine !== undefined) error ??= '--agent-engine may only be given once';
+      if (value !== 'pi' && value !== 'freehand') {
+        error ??= '--agent-engine must be pi or freehand';
+      } else {
+        engine = value;
+      }
     }
     i++;
   }
@@ -120,7 +132,10 @@ export function extractHeadlessAgentArgs(argv: string[]): {
     error ??= '--model and --prompt must be used together';
   }
   if (error) return { rest, error };
-  return model !== undefined && prompt !== undefined ? { rest, options: { model, prompt } } : { rest };
+  const result: { rest: string[]; options?: HeadlessAgentOptions; engine?: AgentEngineKind } = { rest };
+  if (model !== undefined && prompt !== undefined) result.options = { model, prompt };
+  if (engine !== undefined) result.engine = engine;
+  return result;
 }
 
 /**

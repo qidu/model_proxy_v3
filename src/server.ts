@@ -56,6 +56,7 @@ export function buildNodeEnv(source: NodeJS.ProcessEnv = process.env): NodeEnv {
     DEV_NO_KEY: source.DEV_NO_KEY || 'false',
     PROXY_CLIENT_API_KEY: source.PROXY_CLIENT_API_KEY,
     AGENT: source.AGENT,
+    AGENT_ENGINE: source.AGENT_ENGINE,
     CONVERSATION_STATE: source.CONVERSATION_STATE || 'false',
     PRIVACY_FILTER_URL: source.PRIVACY_FILTER_URL,
     PRIVACY_FILTER_TIMEOUT_MS: source.PRIVACY_FILTER_TIMEOUT_MS,
@@ -390,6 +391,7 @@ function main(): void {
           return loadProxyConfig(env);
         },
         port,
+        engine: headlessArgs.engine,
         ...headlessAgentOptions,
       }).catch((err) => {
         headlessAgentFailed = headlessAgentOptions !== undefined;

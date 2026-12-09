@@ -1,5 +1,6 @@
 /**
- * Hand-authored tools for the built-in agent sessions (see src/agent-session.ts).
+ * Hand-authored tools for Pi agent sessions (see src/agent-session.ts).
+ * FreeHand's bash-only tool lives in freehand-tools.ts and reuses the safety checks.
  *
  * Deliberately minimal — read_file/write_file/bash, plus find_skill/add_skill when the
  * `skills` CLI (vercel-labs/skills, npm package "skills") is available. No speculative
@@ -138,7 +139,7 @@ const DANGEROUS_COMMAND_PATTERNS: { pattern: RegExp; reason: string }[] = [
   { pattern: /\bcurl\b[^|]*\|\s*(sh|bash|zsh)\b|\bwget\b[^|]*\|\s*(sh|bash|zsh)\b/, reason: 'piping a remote download directly into a shell' },
 ];
 
-function findDangerousPattern(command: string): string | null {
+export function findDangerousPattern(command: string): string | null {
   for (const { pattern, reason } of DANGEROUS_COMMAND_PATTERNS) {
     if (pattern.test(command)) return reason;
   }
@@ -170,7 +171,7 @@ const COMMAND_SEPARATOR = /&&|\|\||[;|]/;
 // second rm/mv behind an earlier, innocuous one. Separate from
 // findDangerousPattern because it needs workDir to resolve relative paths
 // (Section 12).
-function findPathEscapingRmMv(command: string, workDir: string): string | null {
+export function findPathEscapingRmMv(command: string, workDir: string): string | null {
   for (const segment of command.split(COMMAND_SEPARATOR)) {
     const match = RM_MV_COMMAND.exec(segment);
     if (!match) continue;

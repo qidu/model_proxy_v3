@@ -969,47 +969,60 @@ proxy cannot be recorded.
 
 ## Agent sessions (optional)
 
+Two agent implementations are available: **Pi** (the default) and **FreeHand**. Select one with
+`--agent-engine pi|freehand` or `AGENT_ENGINE=pi|freehand`. 
+
+(Warning: set a lower token budget for freehand.)
+
 Run one agent task without a TUI by passing a configured model or alias and a prompt. The
 command starts the loopback proxy, runs the task in the current directory, streams the
 assistant's text reply to stdout, and exits when the task finishes. Diagnostics go to stderr.
 
 ```bash
 npm run server -- --model smart-coder --prompt "Summarize this project"
+npm run server -- --agent-engine freehand --model smart-coder --prompt "Summarize this project"
 ```
 
-Both flags are required. `--agent` is optional and does not change the one-shot behavior;
-this mode cannot be combined with `--tui` or `--rpc`. It uses the default
-50,000,000-token / 100-turn budget and the same tools and safety limits
-as the interactive session below, but skips model verification and all interactive pickers.
+Both model/prompt flags are required. `--agent` is optional and does not change the one-shot
+behavior; this mode cannot be combined with `--tui` or `--rpc`. It uses the default
+50,000,000-token / 100-turn budget and the same tools and safety limits as the selected
+interactive session below, but skips model verification and all interactive pickers.
 
-Start an interactive [`pi-agent-core`](https://github.com/earendil-works/pi-agent-core)
-agent session that uses the proxy's own `/v1/messages` endpoint (loopback) as its LLM
-provider — useful for exercising the proxy's routing/quotas/transforms through a real
-agent loop without a separate client:
+Start an interactive agent session alongside the loopback proxy—useful for exercising the
+proxy's routing, quotas, and transforms through a real agent loop without a separate client:
 
 ```bash
 npm run server -- --agent
-# equivalent:
+npm run server -- --agent --agent-engine freehand
+# equivalent Pi invocation:
 AGENT=true npm run server
 ```
 
 `--agent`/`AGENT` and `--tui`/`TUI` are mutually exclusive; if both are set, `AGENT` wins
 with a warning. Either flag also enables `--dashboard` (token-stats persistence).
 
-**Flow:** pick a working directory (tools are confined to it) → system prompt loads
-`AGENTS.md`/`CLAUDE.md` from that directory, with an optional multi-select for
-already-installed `pi` skills (global `~/.pi/agent/skills` or project `.pi/skills`),
-plus skills installable on demand from other agents via the [`skills`](https://github.com/vercel-labs/skills)
-CLI → pick a model alias from `proxy_config.toml` → a verification message confirms it
-replies → set a budget (tokens and/or turns, default 50,000,000 tokens / 100 turns) →
-enter a free-text task. The agent runs with `read_file`/`write_file`/`bash` tools (plus
-`find_skill`/`add_skill` when the `skills` CLI is available, capped at 5 runtime
-installs/session) until the task completes or the budget is hit, then prompts for a
-follow-up task in the same conversation. Each interactive run generates a UUID and
-passes it to the Pi SDK as `sessionId`; loopback requests also carry it as
-`x-agent-session-id`, so verification, follow-ups, and every selected endpoint
-schema share one proxy trajectory session. Set `TRAJ=true` to also log the full session
-transcript to a private (`0600`), per-session file under `os.tmpdir()`.
+**Shared flow:** pick a working directory (tools are confined to it) → load
+`AGENTS.md`/`CLAUDE.md` from that directory → pick a model alias from `proxy_config.toml` →
+a verification message confirms it replies → set a token and/or turn budget → enter a task.
+After completion, follow-up tasks continue the same conversation. Mid-run input queues as a
+follow-up by default; ctrl-s toggles turn-boundary steering. Each run generates a UUID;
+loopback requests carry it as `x-agent-session-id`, so verification, follow-ups, and tasks
+share one proxy trajectory session. Set `TRAJ=true` to also log the full console transcript to
+a private (`0600`), per-session file under `os.tmpdir()`.
+
+**Pi:** uses [`pi-agent-core`](https://github.com/earendil-works/pi-agent-core), defaults to
+`/v1/messages`, and offers the endpoint-schema picker. Its optional skill multi-select loads
+global `~/.pi/agent/skills` or project `.pi/skills`; the `skills` CLI can also install skills
+on demand. The agent has `read_file`/`write_file`/`bash`, plus `find_skill`/`add_skill` when
+that CLI is available (capped at 5 runtime installs/session).
+
+**FreeHand v1:** is a Node behavioral port of FreeHand's minimal loop. It always uses OpenAI
+Chat Completions at `/v1/chat/completions`, exposes only `bash` with a model-set `timeout_s`,
+and stores an editable provider-native `transcript.json` in a private temporary session
+directory. Commands run with `FREEHAND_SESSION` set to that directory. Valid transcript edits
+are adopted before the next model call; malformed edits retain the previous context, and an
+API-rejected edit restores the last accepted transcript. Pi skills, images, other endpoint
+schemas, and restart/resume are not included in v1.
 
 **Logging:** proxy diagnostics (every `console` level, including WARN/ERROR) are shown on a
 single dedicated row above the `──` rule rather than written to the terminal directly — a raw
@@ -1019,18 +1032,18 @@ truncated to the terminal width so it never wraps, and the row takes no space at
 first log arrives. Console output goes back to the real stderr when the session ends, so
 background/non-agent logging is unaffected.
 
-**Dependencies:** `pi-agent-core` (bundled), and optionally the `skills` CLI
-(`npm install skills`) for the dynamic skill-install tools — omitted with a notice if
-unavailable.
+**Dependencies:** `pi-agent-core` (bundled) for Pi, and optionally the `skills` CLI
+(`npm install skills`) for Pi's dynamic skill-install tools. FreeHand uses Node built-ins and
+the same bundled terminal UI; it needs no Python installation or additional package.
 
-**Risks/limits:** ⚠️ no OS-level sandbox — `bash` runs via a plain `/bin/sh -c` child
-process with the full privileges of the user running the server. Tool safety is limited
-to non-bypassable but simple raw string/regex checks (not a real shell parser): path
-confinement to the working directory + `/tmp`, and a denylist of destructive patterns
-(`rm -rf`, `kill -9`, `git push --force`, `chmod -R 777`, piping `curl`/`wget` into a
-shell). These stop obviously destructive self-inflicted commands, not an adversarial or
-sufficiently obfuscated one. Only run agent sessions against working directories and
-models you trust. See `src/agent-tools.ts` for the exact checks.
+**Risks/limits:** ⚠️ no OS-level sandbox — shell commands run with the full privileges of the
+user running the server. Tool safety is limited to non-bypassable but simple raw string/regex
+checks (not a real shell parser): path confinement to the working directory + `/tmp`, and a
+denylist of destructive patterns (`rm -rf`, `kill -9`, `git push --force`, `chmod -R 777`,
+piping `curl`/`wget` into a shell). These stop obviously destructive self-inflicted commands,
+not an adversarial or sufficiently obfuscated one. Only run agent sessions against working
+directories and models you trust. See `src/agent-tools.ts` and `src/freehand-tools.ts` for the
+exact checks.
 
 ## 🤝 Contributing
 
