@@ -18,7 +18,7 @@ import { convertOpenAIToClaudeResponse, SYNTHETIC_THINKING_SIGNATURE, TokenCount
 import { createStreamTransformer } from '../converters/streaming.js';
 import { validateClaudeMessagesRequest } from '../utils/validation.js';
 import { handleTargetApiError } from '../utils/errors.js';
-import { normalizeOpenAIToClaudeThinking } from '../utils/thinking.js';
+import { isClaude5Target, normalizeClaude5Thinking, normalizeOpenAIToClaudeThinking } from '../utils/thinking.js';
 import { validateBetaFeatures, hasBetaFeature } from '../utils/beta-features.js';
 import { isSdkUrl, handleSdkOpenAIRequest, handleSdkAnthropicRequest } from '../utils/sdk-handler.js';
 import { addForwardedHeaders } from '../utils/routing.js';
@@ -519,13 +519,17 @@ export async function handleMessagesRequest(
   // Convert to OpenAI format
   const openaiRequest: OpenAIRequest = convertClaudeToOpenAIRequest(claudeRequest, targetModelId, conversionOptions);
 
-  // Strip thinking field for openai-completions (derive reasoning_effort from budget_tokens)
-  if (upstreamMode === 'openai-completions' && openaiRequest.thinking !== undefined) {
+  // Most Completions upstreams take only reasoning_effort. Claude 5 gateways take the native adaptive fields instead.
+  const claude5Completions = upstreamMode === 'openai-completions' && isClaude5Target(targetModelId);
+  if (upstreamMode === 'openai-completions' && openaiRequest.thinking !== undefined && !claude5Completions) {
     if (openaiRequest.thinking.enabled && openaiRequest.thinking.budget_tokens !== undefined && !openaiRequest.reasoning_effort) {
       const budget = openaiRequest.thinking.budget_tokens;
       openaiRequest.reasoning_effort = budgetToReasoningEffort(budget, conversionOptions);
     }
     delete openaiRequest.thinking;
+  }
+  if (claude5Completions) {
+    normalizeClaude5Thinking(openaiRequest as unknown as Record<string, unknown>, targetModelId);
   }
 
   // OpenAI Responses API upstream: convert Claude Messages → Responses directly,

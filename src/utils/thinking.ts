@@ -22,7 +22,10 @@ export function normalizeClaude5Thinking(body: Record<string, unknown>, model: s
   if (!thinking || typeof thinking !== 'object' || Array.isArray(thinking)) return;
   const config = thinking as Record<string, unknown>;
   const disabled = config.type === 'disabled' || config.type === false || config.enabled === false;
-  if (disabled && !isAlwaysThinkingClaude5Target(model)) return;
+  if (disabled && !isAlwaysThinkingClaude5Target(model)) {
+    if (config.enabled === false) body.thinking = { type: 'disabled' };
+    return;
+  }
   if (!disabled && config.type !== 'enabled' && config.type !== true && config.type !== 'adaptive' && config.enabled !== true) return;
 
   const outputConfig = body.output_config;
@@ -32,6 +35,7 @@ export function normalizeClaude5Thinking(body: Record<string, unknown>, model: s
   const effort = output.effort ?? body.reasoning_effort ??
     (typeof budget === 'number' ? budgetToReasoningEffort(budget) : undefined);
   if (effort !== undefined) body.output_config = { ...output, effort };
+  delete body.reasoning_effort;
   body.thinking = { ...config, type: 'adaptive' };
   delete (body.thinking as Record<string, unknown>).budget_tokens;
   delete (body.thinking as Record<string, unknown>).enabled;

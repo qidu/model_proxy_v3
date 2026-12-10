@@ -114,6 +114,9 @@ describe('normalizeClaude5Thinking', () => {
       normalizeClaude5Thinking(body, model);
       assert.deepEqual(body, { thinking: { type: 'disabled' } });
     }
+    const openAIStyle: Record<string, unknown> = { thinking: { enabled: false } };
+    normalizeClaude5Thinking(openAIStyle, 'claude-opus-5');
+    assert.deepEqual(openAIStyle, { thinking: { type: 'disabled' } });
   });
 
   it('leaves older model IDs unchanged', () => {

@@ -639,6 +639,34 @@ describe('handleMessagesRequest', () => {
     assert.equal('thinking' in upstreamCalls[0].body, false);
   });
 
+  it('sends native adaptive thinking to a Claude 5 openai-completions target', async () => {
+    const response = await postMessages({
+      model: 'code-strong',
+      max_tokens: 8192,
+      thinking: { type: 'enabled', budget_tokens: 4096 },
+      messages: [{ role: 'user', content: 'Think carefully' }],
+    }, 'openai-completions', undefined, undefined, 'claude-opus-5-5');
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(upstreamCalls[0].body.thinking, { type: 'adaptive' });
+    assert.deepEqual(upstreamCalls[0].body.output_config, { effort: 'high' });
+    assert.equal('reasoning_effort' in upstreamCalls[0].body, false);
+  });
+
+  it('does not invent effort for a Claude 5 openai-completions target', async () => {
+    const response = await postMessages({
+      model: 'code-strong',
+      max_tokens: 8192,
+      thinking: { type: 'adaptive' },
+      messages: [{ role: 'user', content: 'Think carefully' }],
+    }, 'openai-completions', undefined, undefined, 'claude-opus-5-5');
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(upstreamCalls[0].body.thinking, { type: 'adaptive' });
+    assert.equal('output_config' in upstreamCalls[0].body, false);
+    assert.equal('reasoning_effort' in upstreamCalls[0].body, false);
+  });
+
   it('honors interleaved thinking from a comma-separated beta header without clamping', async () => {
     const betaHeader = 'future-feature, interleaved-thinking-2025-05-14';
     const response = await postMessages({
