@@ -5,6 +5,16 @@ Historical changes to `model_proxy_v3`. For current usage documentation, see
 
 ## Latest Changes
 
+### fix(dashboard): preserve non-editable config fields on save
+
+Editing a model entry or composite alias in the dashboard page or TUI no longer drops fields those editors do not
+display. Bulk dashboard saves keep a model entry's `transforms` (e.g. `deepseek_v4_anthropic_compat`) and
+`max_tokens`, and keep composite `decision`, `toolset`, and per-target `ability`; coordinator `coord` weights now
+survive the save validator instead of being stripped. Per-target mutations (the TUI wizards and dedicated dashboard
+endpoints) also retain composite `decision`/`toolset`. Hand-written `toolset` arrays with more than one entry now
+parse correctly (the composite inline-table splitter respects `[]` nesting), and config validation recognises
+`toolset`/`fusion_options`/`decision` as composite meta keys rather than rejecting them as invalid targets.
+
 ### fix(anthropic): use adaptive thinking for Claude 5 targets
 
 Native Anthropic Messages pass-through, Claude 5 OpenAI Chat Completions gateways, and the Responses, Interactions, and generateContent request converters now translate legacy enabled thinking and `budget_tokens` into `thinking.type = "adaptive"` for resolved `claude-*-5-*` target models. Explicit effort and structured-output settings are preserved, legacy budgets map to the corresponding effort, and omitted effort continues to use the native API default. Disabled thinking becomes adaptive on Opus 5.5, Sonnet 5.5, Haiku 5.5, and Fable targets, which require thinking; Opus 5, Sonnet 5, older Claude targets, and their disabled-thinking behavior remain unchanged.

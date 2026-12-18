@@ -1681,9 +1681,9 @@ function parseCompositeModelConfig(rawValue: string): CompositeModelConfig {
     }
 
     if (!inQuotes) {
-      if (char === '{') {
+      if (char === '{' || char === '[') {
         depth += 1;
-      } else if (char === '}') {
+      } else if (char === '}' || char === ']') {
         depth -= 1;
       } else if (char === ',' && depth === 0) {
         if (current.trim()) {
@@ -2434,6 +2434,13 @@ export function validateProxyConfig(config: ProxyConfig): ValidationResult {
       for (const [targetModel, targetValue] of Object.entries(targets)) {
         if (targetModel.startsWith('_')) continue; // skip internal markers
         if (targetModel === 'token_limit') continue; // validated separately above
+        if (targetModel === 'toolset') {
+          if (!Array.isArray(targetValue) || !targetValue.every((t) => typeof t === 'string')) {
+            errors.push({ path: `composite.${alias}.toolset`, message: `toolset must be an array of tool names` });
+          }
+          continue;
+        }
+        if (targetModel === 'fusion_options' || targetModel === 'decision') continue; // meta keys, not targets
         if (!targetValue || typeof targetValue !== 'object' || Array.isArray(targetValue)) {
           errors.push({ path: `composite.${alias}.${targetModel}`, message: `invalid target config` });
           continue;
@@ -4420,6 +4427,19 @@ function validateAndNormalizeComposite(payload: unknown): Record<string, Composi
         continue;
       }
 
+      if (key === 'toolset') {
+        if (!Array.isArray(rawValue) || !rawValue.every((t) => typeof t === 'string')) {
+          throw new Error(`Invalid toolset for alias: ${alias} — must be an array of tool names`);
+        }
+        targetConfig.toolset = [...rawValue];
+        continue;
+      }
+      if (key === 'decision') {
+        // Not editable in the dashboard — applyDashboardConfigUpdate re-attaches
+        // the saved value from the base config after validation.
+        continue;
+      }
+
       if (!isPlainObject(rawValue)) {
         throw new Error(`Invalid composite target config for: ${alias}.${key}`);
       }
@@ -4448,6 +4468,18 @@ function validateAndNormalizeComposite(payload: unknown): Record<string, Composi
           throw new Error(`Invalid fusion for: ${alias}.${key}`);
         }
         entry.fusion = rawValue.fusion;
+      }
+      if ('coord' in rawValue) {
+        if (typeof rawValue.coord !== 'number' || !Number.isFinite(rawValue.coord)) {
+          throw new Error(`Invalid coord for: ${alias}.${key}`);
+        }
+        entry.coord = rawValue.coord;
+      }
+      if ('ability' in rawValue) {
+        if (typeof rawValue.ability !== 'string') {
+          throw new Error(`Invalid ability for: ${alias}.${key}`);
+        }
+        entry.ability = rawValue.ability;
       }
       if ('role' in rawValue) {
         if (!(['panel', 'judge', 'synth', 'planner', 'executor'] as string[]).includes(rawValue.role as string)) {
@@ -4589,7 +4621,8 @@ function validateAndNormalizeDashboardModels(payload: unknown): Record<string, D
         // (mirroring sanitizeDashboardCategoryConfig on GET). Dashboard/TUI
         // clients PUT back the same 3-element tuples they GET, so the trim is a
         // no-op for them; a raw PUT that includes index 4/5 (transforms /
-        // max_tokens) is truncated because bulk dashboard saves do not edit them.
+        // max_tokens) is truncated here — applyDashboardConfigUpdate re-attaches
+        // those indices from the existing entry when it rebuilds the category.
         category[key] = value.slice(0, 3) as DashboardModelArrayConfig;
         continue;
       }
@@ -4601,6 +4634,38 @@ function validateAndNormalizeDashboardModels(payload: unknown): Record<string, D
   }
 
   return result;
+}
+
+/**
+ * The dashboard neither displays nor edits the composite `decision` block or
+ * per-target `ability`, so a bulk save payload never carries them. Re-attach
+ * the saved values from the base config so editing visible composite fields
+ * does not silently drop them. Aliases/targets absent from the payload were
+ * deliberately removed and get nothing back.
+ */
+function mergeCompositePreservingHiddenFields(
+  base: ProxyConfig['composite'],
+  next: Record<string, CompositeModelConfig>,
+): Record<string, CompositeModelConfig> {
+  for (const [alias, baseTargets] of Object.entries(base || {})) {
+    const nextTargets = next[alias];
+    if (!nextTargets || !baseTargets || typeof baseTargets !== 'object' || Array.isArray(baseTargets)) continue;
+    const baseAlias = baseTargets as CompositeModelConfig;
+    if (nextTargets.decision === undefined && baseAlias.decision !== undefined) {
+      nextTargets.decision = { ...(baseAlias.decision as DecisionConfig) };
+    }
+    if (nextTargets.toolset === undefined && Array.isArray(baseAlias.toolset)) {
+      nextTargets.toolset = [...baseAlias.toolset];
+    }
+    for (const [targetName, baseCfg] of getCompositeTargetEntries(baseAlias)) {
+      const nextCfg = nextTargets[targetName];
+      if (!nextCfg || typeof nextCfg !== 'object' || Array.isArray(nextCfg)) continue;
+      if (baseCfg?.ability !== undefined && (nextCfg as CompositeTargetConfig).ability === undefined) {
+        (nextCfg as CompositeTargetConfig).ability = baseCfg.ability;
+      }
+    }
+  }
+  return next;
 }
 
 export function applyDashboardConfigUpdate(baseConfig: ProxyConfig, payload: unknown): ProxyConfig {
@@ -4615,7 +4680,7 @@ export function applyDashboardConfigUpdate(baseConfig: ProxyConfig, payload: unk
   const nextConfig: ProxyConfig = {
     ...baseConfig,
     models: { ...(baseConfig.models || {}) },
-    composite: compositePayload,
+    composite: mergeCompositePreservingHiddenFields(baseConfig.composite, compositePayload),
     schedule: payload.schedule === undefined
       ? cloneScheduleConfig(baseConfig.schedule)
       : schedulePayload,
@@ -4652,7 +4717,13 @@ export function applyDashboardConfigUpdate(baseConfig: ProxyConfig, payload: unk
           : existingCategory[key];
         const preservedModelApiKey = Array.isArray(existingEntry) ? (existingEntry[2] || '') : '';
         const modelMode = value[2] || ''; // dashboard sends [target, base_url, mode]
-        rebuiltCategory[key] = [value[0] || '', value[1] || '', preservedModelApiKey, modelMode];
+        const nextEntry: string[] = [value[0] || '', value[1] || '', preservedModelApiKey, modelMode];
+        // Indices 4/5 (transforms, max_tokens) are not dashboard-editable —
+        // keep whatever the existing entry carries.
+        if (Array.isArray(existingEntry) && existingEntry.length > 4) {
+          nextEntry.push(...existingEntry.slice(4));
+        }
+        rebuiltCategory[key] = nextEntry;
       }
     }
 
@@ -4687,6 +4758,14 @@ function cloneCompositeConfig(composite: ProxyConfig['composite']): Record<strin
       const fusionOpts = (targets as CompositeModelConfig).fusion_options;
       if (fusionOpts && typeof fusionOpts === 'object') {
         nextTargets.fusion_options = { ...(fusionOpts as FusionOptions) };
+      }
+      const toolset = (targets as CompositeModelConfig).toolset;
+      if (Array.isArray(toolset)) {
+        nextTargets.toolset = [...toolset];
+      }
+      const decision = (targets as CompositeModelConfig).decision;
+      if (decision && typeof decision === 'object') {
+        nextTargets.decision = { ...(decision as DecisionConfig) };
       }
       for (const [targetModel, config] of Object.entries(targets as Record<string, unknown>)) {
         if (COMPOSITE_META_KEYS.has(targetModel)) {
@@ -4876,8 +4955,12 @@ export function upsertCompositeTarget(
   if (existingLimit !== undefined) {
     nextTargets.token_limit = existingLimit;
   }
+  const existingToolset = (existingTargets as CompositeModelConfig).toolset;
+  if (Array.isArray(existingToolset)) {
+    nextTargets.toolset = [...existingToolset];
+  }
   for (const [name, config] of Object.entries(existingTargets)) {
-    if (name === 'token_limit') {
+    if (name === 'token_limit' || name === 'toolset') {
       continue;
     }
     if (config && typeof config === 'object' && !Array.isArray(config)) {

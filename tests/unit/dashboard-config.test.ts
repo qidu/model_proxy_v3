@@ -12,6 +12,7 @@ import {
   handleDashboardPutConfig,
   handleDashboardUpsertModelTarget,
   handleDashboardUpsertScheduleTarget,
+  upsertCompositeTargetFromDashboard,
   type DashboardSnapshot,
 } from '../../src/handlers/dashboard.js';
 import type { Env } from '../../src/types/shared.js';
@@ -325,5 +326,127 @@ describe('dashboard composite and schedule mutations', () => {
     assert.equal(removeAlias.status, 200);
     persisted = loadProxyConfigFromPath(configPath);
     assert.equal(persisted.schedule.scheduled, undefined);
+  });
+});
+
+describe('dashboard and TUI saves preserve non-editable fields', () => {
+  const RICH_CONFIG_TOML = `
+[models.free]
+upstream_mode = "openai-completions"
+base_url = "https://category.example/v1"
+api_key = "category-secret"
+alpha = ["vendor/alpha", "https://alpha.example/v1", "model-secret", "openai-responses"]
+beta = {target = "vendor/beta", base_url = "https://beta.example/v1", api_key = "beta-secret", mode = "anthropic-messages", transforms = "deepseek_compat", max_tokens = 8192}
+
+[transforms.deepseek_compat]
+schema = "anthropic-messages"
+
+[composite]
+"smart" = {decision = {model = "laya", url = "http://127.0.0.1:8765/decision", threshold = 0, timeout_ms = 5000}, toolset = ["Edit", "Write"], "alpha" = {share = 1, ability = "coding,debugging"}, "beta" = {coord = 2, role = "planner"}}
+`;
+
+  function writeRichConfig(): void {
+    writeFileSync(configPath, RICH_CONFIG_TOML, 'utf8');
+    clearProxyConfigCache();
+  }
+
+  it('keeps transforms and max_tokens when a bulk save edits a model entry', async () => {
+    writeRichConfig();
+    const payload = {
+      models: {
+        free: {
+          upstream_mode: 'openai-completions',
+          base_url: 'https://category.example/v1',
+          alpha: ['vendor/alpha', 'https://alpha.example/v1', 'openai-responses'],
+          beta: ['vendor/beta-v2', 'https://beta2.example/v1', 'openai-completions'],
+        },
+      },
+      composite: {
+        smart: {
+          toolset: ['Edit', 'Write'],
+          alpha: { share: 1 },
+          beta: { coord: 2, role: 'planner' },
+        },
+      },
+    };
+
+    const response = await handleDashboardPutConfig(putRequest(payload), env(), proxyConfig);
+    assert.equal(response.status, 200);
+
+    const persisted = loadProxyConfigFromPath(configPath);
+    assert.deepEqual((persisted.models.free as Record<string, unknown>).beta, [
+      'vendor/beta-v2', 'https://beta2.example/v1', 'beta-secret', 'openai-completions', 'deepseek_compat', '8192',
+    ]);
+    const toml = readFileSync(configPath, 'utf8');
+    assert.match(toml, /transforms = "deepseek_compat"/);
+    assert.match(toml, /max_tokens = 8192/);
+  });
+
+  it('keeps decision, toolset, ability, and coord when a bulk save edits composite targets', async () => {
+    writeRichConfig();
+    const payload = {
+      models: {
+        free: {
+          upstream_mode: 'openai-completions',
+          base_url: 'https://category.example/v1',
+          alpha: ['vendor/alpha', 'https://alpha.example/v1', 'openai-responses'],
+          beta: ['vendor/beta', 'https://beta.example/v1', 'anthropic-messages'],
+        },
+      },
+      composite: {
+        smart: {
+          toolset: ['Edit', 'Write'],
+          alpha: { share: 5 },
+          beta: { coord: 3, role: 'planner' },
+        },
+      },
+    };
+
+    const response = await handleDashboardPutConfig(putRequest(payload), env(), proxyConfig);
+    assert.equal(response.status, 200);
+
+    const persisted = loadProxyConfigFromPath(configPath);
+    const smart = persisted.composite.smart as Record<string, any>;
+    assert.deepEqual(smart.decision, {
+      model: 'laya', url: 'http://127.0.0.1:8765/decision', threshold: 0, timeout_ms: 5000,
+    });
+    assert.deepEqual(smart.toolset, ['Edit', 'Write']);
+    assert.equal(smart.alpha.share, 5);
+    assert.equal(smart.alpha.ability, 'coding,debugging');
+    assert.equal(smart.beta.coord, 3);
+    assert.equal(smart.beta.role, 'planner');
+    const toml = readFileSync(configPath, 'utf8');
+    assert.match(toml, /decision = \{model = "laya"/);
+    assert.match(toml, /ability = "coding,debugging"/);
+  });
+
+  it('keeps transforms on a model entry edited through the dedicated target endpoint (TUI wizard path)', async () => {
+    writeRichConfig();
+    const response = await handleDashboardUpsertModelTarget(mutationRequest({
+      target: 'vendor/beta-v2',
+      base_url: 'https://beta2.example/v1',
+      api_key: 'beta-secret',
+      mode: 'openai-completions',
+    }), env(), 'free', 'beta');
+    assert.equal(response.status, 200);
+
+    const persisted = loadProxyConfigFromPath(configPath);
+    assert.deepEqual((persisted.models.free as Record<string, unknown>).beta, [
+      'vendor/beta-v2', 'https://beta2.example/v1', 'beta-secret', 'openai-completions', 'deepseek_compat', '8192',
+    ]);
+  });
+
+  it('keeps decision, toolset, and ability on a composite alias edited through the per-target endpoint (TUI path)', () => {
+    writeRichConfig();
+    upsertCompositeTargetFromDashboard(env(), 'smart', 'alpha', { share: 7 });
+
+    const persisted = loadProxyConfigFromPath(configPath);
+    const smart = persisted.composite.smart as Record<string, any>;
+    assert.equal(smart.alpha.share, 7);
+    assert.equal(smart.alpha.ability, 'coding,debugging');
+    assert.deepEqual(smart.toolset, ['Edit', 'Write']);
+    assert.deepEqual(smart.decision, {
+      model: 'laya', url: 'http://127.0.0.1:8765/decision', threshold: 0, timeout_ms: 5000,
+    });
   });
 });

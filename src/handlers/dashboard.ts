@@ -2704,6 +2704,9 @@ export function handleDashboardPage(env: Env): Response {
 
         Object.keys(targets || {}).forEach((targetName) => {
           if (targetName === 'token_limit' || targetName === 'fusion_options') return;
+          // Meta keys the form never edits: echo verbatim so a save round-trips
+          // them and dirty detection stays stable (the backend validates the shape).
+          if (targetName === 'toolset') { aliasCfg.toolset = targets[targetName]; return; }
           // Coordinator target fields
           const coordEl = document.querySelector('[data-kind="comp-coord"][data-alias="' + aliasName + '"][data-target="' + targetName + '"]');
           if (coordEl !== null) {
