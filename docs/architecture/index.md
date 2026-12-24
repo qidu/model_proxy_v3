@@ -48,6 +48,7 @@ Design documents, architectural decisions, and planning documents for Model Prox
 
 ### Proposals
 - [Proposal: DeepSeek Harness LLM Split](./proposal-deepseek-harness-llm-split.md)
+- [Proposal: Extend Tier-1 Transform Ops with `map_enum` and `copy`](./proposal-transform-tier1-copy-and-map-enum.md)
 - [Proposal: Zod Schema Validation](./proposal-zod-schema-validation.md)
 
 ### Spec Compliance
