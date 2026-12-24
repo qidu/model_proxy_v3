@@ -161,6 +161,16 @@ full wire-level contract.
     receives a probabilistic choice. Fail-open: any decision API failure falls back to
     declaration order. Config mirrors `JudgeSidecarConfig`: `decision = { model = "clef",
     url = "https://…", api_key = "…", threshold = 0.5, timeout_ms = 3000, context_prompts = 1 }`.
+  - **Agent-signal routing** (opt-in) — reorder composite candidates using *who is calling*
+    and *what happens next*: the `x-claude-code-*` gateway hint headers (`request-class`,
+    `agent-type`, `prev-tool-durations`, `prompt-id`), Codex client identity with in-proxy
+    derived tool-stall timing, and TokenCake-style `vllm_xargs.tokencake` body metadata.
+    Rules only reorder (never drop) candidates: compaction/auxiliary requests prefer
+    cheap/fast targets, critical-path turns prefer the historically fastest target, long
+    predicted tool stalls prefer throughput/cheap targets, and DAG fan-out rotates the
+    first candidate per prompt. Learned via an in-memory EWMA history; fails open to the
+    static ordering. Enable with `[agent_routing] enabled = true` — see
+    [`docs/plan-agent-signal-composite-routing.md`](./docs/plan-agent-signal-composite-routing.md).
 - **Schedule aliases** — timetable-based routing: pick which model (or composite)
   serves a request based on server-local hour-of-day and day-of-week, with a
   fallback target for any time outside the configured windows.
@@ -629,6 +639,20 @@ Incoming model names resolve through three stacked logic levels (see the
     timeout_ms = 3000, context_prompts = 1 }` — all fields optional except `model` and
     `url` when the block is present. Static precedence: `primary` → `fallback` (ascending)
     → `share` (weighted random) → `decision` (ability-based) → declaration order.
+  - **agent-signal pre-order** (opt-in, `[agent_routing] enabled = true`) — deterministic
+    rules that *reorder* (never drop) candidates before the attempt loop, based on
+    agent-identity and tool-stall signals: `x-claude-code-*` gateway hint headers
+    (`request-class`, `agent-type`, `prev-tool-durations`, `prompt-id`), Codex/pi client
+    identity with in-proxy derived stall timing over `previous_response_id` /
+    `prompt_cache_key` chains, and TokenCake-style `vllm_xargs.tokencake` body metadata
+    (`critical_path`, `near_completion`, `fanout_width`, stall estimates). Rules:
+    `compaction`/`auxiliary` → cheap/fast targets first; critical-path → historically
+    fastest first; predicted stall ≥ `stall_threshold_s` (default 2s) → throughput/cheap
+    first; `fanout_width > 1` → round-robin rotation per `prompt-id`. Outcomes are learned
+    in an in-memory EWMA history per (client, agent, model); cold start and any parse
+    failure keep the incoming order. Parsed signals also enrich the `/decision` state.
+    Per-alias opt-out: `agent_routing = {enabled = false}` inline in the composite entry.
+    Rule hits and the history snapshot are exposed on the dashboard (`agentRouting`).
 - **Level 3 — `[schedule]`** aliases — pick one target by server-local hour-of-day /
   day-of-week windows, with an empty-window fallback target.
 - **Token limits** — global (`general.global_token_limit`) and per-alias caps over
@@ -855,7 +879,9 @@ The full field-by-field reference lives in
 
 - **TOML sections** — `[general]`, `[models.default]`, `[remote]`,
   `[transforms.*]` / `[transforms.default]`, `[privacy_filter]`, `[models.decision]`,
-  `[dashboard]`, `[models.passthrough]`.
+  `[dashboard]`, `[models.passthrough]`, `[agent_routing]` (opt-in agent-signal
+  composite routing; per-alias override via `agent_routing = {...}` inline in the
+  composite entry).
 - **`[spool]` (opt-in)** — the SSD spool for large request/response bodies and individual SSE
   events, off by default: a body past `threshold_bytes` (1 MiB) is streamed to `dir` instead of
   held in RAM, with §5.4's blob cache and ref layer, §5.9's RAM admission budget and §5.8's

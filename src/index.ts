@@ -44,7 +44,8 @@ import {
   handleDashboardUpsertModelTarget,
   handleDashboardUpsertScheduleTarget,
 } from './handlers/dashboard.js';
-import { loadProxyConfig, clearProxyConfigCache, dumpProxyConfigToml, getConfiguredModelIds, getModelRouteConfig, getCompositeRouteCandidates, getCompositeAliasMode, resolveFusionPlan, resolveCoordinatorPlan, FusionPlan, ModelRouteConfig, ProxyConfig, CompositeRouteCandidate, CompositeTargetConfig, parseHumanTokenLimit, getAllowedHostsFromConfig, resolveScheduleTarget, getDefaultUpstreamConfig, resolveCompositeWithDecision, DecisionRequestContext } from './utils/config-loader.js';
+import { loadProxyConfig, clearProxyConfigCache, dumpProxyConfigToml, getConfiguredModelIds, getModelRouteConfig, getCompositeRouteCandidates, getCompositeAliasMode, resolveFusionPlan, resolveCoordinatorPlan, FusionPlan, ModelRouteConfig, ProxyConfig, CompositeRouteCandidate, CompositeTargetConfig, parseHumanTokenLimit, getAllowedHostsFromConfig, resolveScheduleTarget, getDefaultUpstreamConfig, resolveCompositeWithDecision, DecisionRequestContext, resolveAgentRoutingConfig } from './utils/config-loader.js';
+import { wrapResponseOnBodyEnd, parseAgentSignals, reorderCandidatesForAgentSignals, getAgentModelHistory, recordAgentSignalSamples, recordAgentModelOutcome, noteAgentRoutingRuleHit, agentKeyOf, type AgentSignals } from './utils/agent-signals.js';
 import { parseAuthTargets, hasRequiredProtocolVersion, validateDescriptorEntries, dedupeAndCap, descriptorToRoute, outcomeFromResponse, outcomeFromError, isRetryableOutcome, DEFAULT_MAX_TARGETS, DEFAULT_MAX_TARGET_RETRIES, RemoteTargetDescriptor, AttemptOutcome } from './utils/target-retry.js';
 import { detectCoordinatorStage } from './utils/coordinator.js';
 import { type EmbeddingUpstreamMode } from './utils/upstream-modes.js';
@@ -1339,6 +1340,10 @@ export default {
       let compositeAttempts: RouteAttempt[] | undefined;
       let compositeAliasName: string | undefined;
       let scheduleAliasName: string | undefined;
+      let compositeAgentSignals: AgentSignals | undefined;
+      // Output tokens of the most recent attempt (set by the usage extractors in
+      // runAttempt); feeds agent-signal throughput history. Attempts are sequential.
+      let attemptOutputTokens: number | undefined;
 
       // Privacy filter: sentinel -> original mapping for this request, restored
       // on the client-facing response. Empty unless redaction actually runs.
@@ -1870,12 +1875,45 @@ export default {
               })).filter((t: any) => t.name);
             }
 
+            // Parse agent signals (x-claude-code-* hints, Codex/pi identity,
+            // TokenCake body metadata) before decision resolution so the
+            // decision state can be enriched with them (plan §4). Opt-in via
+            // [agent_routing]; disabled keeps today's ordering untouched.
+            const agentRouting = resolveAgentRoutingConfig(modelName, proxyConfig);
+            if (agentRouting.enabled) {
+              try {
+                compositeAgentSignals = parseAgentSignals(request, body, { requestId, logger });
+                decisionContext.agentSignals = compositeAgentSignals;
+              } catch (err) {
+                compositeAgentSignals = undefined;
+                logger.error(requestId, `[agent-routing] signal parsing failed; using static ordering: ${(err as Error)?.message ?? err}`);
+              }
+            }
+
             // Try decision-aware resolution first
             let compositeCandidates = await resolveCompositeWithDecision(modelName, proxyConfig, decisionContext);
 
             // Fall back to default logic if decision API not used or failed
             if (!compositeCandidates) {
               compositeCandidates = getCompositeRouteCandidates(modelName, proxyConfig);
+            }
+
+            // Deterministic pre-order: agent-signal rules re-sort candidates
+            // (never drop); no matching rule keeps the incoming order.
+            if (compositeAgentSignals && compositeCandidates.length > 0) {
+              try {
+                const history = getAgentModelHistory();
+                recordAgentSignalSamples(compositeAgentSignals, history);
+                const reordered = reorderCandidatesForAgentSignals(compositeAgentSignals, compositeCandidates, history, { stallThresholdS: agentRouting.stallThresholdS });
+                if (reordered.rule) {
+                  compositeCandidates = reordered.candidates;
+                  noteAgentRoutingRuleHit(modelName, reordered.rule);
+                  const stallS = compositeAgentSignals.predictedStallS ?? history.predictToolStallS(compositeAgentSignals.client);
+                  logger.debug(requestId, `[agent-routing] req=${requestId} class=${compositeAgentSignals.requestClass ?? 'main'} agent=${compositeAgentSignals.agentType ?? '-'} stall=${stallS ?? '-'}s chose=${compositeCandidates[0]?.modelName ?? '-'} rule=${reordered.rule}`);
+                }
+              } catch (err) {
+                logger.error(requestId, `[agent-routing] reorder failed; using static ordering: ${(err as Error)?.message ?? err}`);
+              }
             }
 
             compositeAliasName = (compositeCandidates.length > 0 || (request as any)._coordCandidate) ? modelName : undefined;
@@ -2877,6 +2915,7 @@ export default {
               try {
                 const usage = extractUsageFromResponsePayload(payload);
                 if (usage) {
+                  attemptOutputTokens = usage.output_tokens;
                   recordModelUsage(attemptModelId, usage);
                   if (modelUsageRecordUrl) {
                     recordModelUsageToRemote(
@@ -2908,17 +2947,20 @@ export default {
               attemptModelId,
               compositeAliasName,
               modelUsageRecordUrl
-                ? (usage, responseBody) => recordModelUsageToRemote(
-                  modelUsageRecordUrl,
-                  buildModelUsageRecordPayload(
-                    requestId, path, endpointUserKey, attemptModelId, usage, 200,
-                    modelUsageRecordBody ? responseBody : undefined,
-                  ),
-                  logger,
-                  modelUsageOneTimeAuthCode,
-                  sidecarForwardedHeaders,
-                )
-                : undefined,
+                ? (usage, responseBody) => {
+                  attemptOutputTokens = usage.output_tokens;
+                  recordModelUsageToRemote(
+                    modelUsageRecordUrl,
+                    buildModelUsageRecordPayload(
+                      requestId, path, endpointUserKey, attemptModelId, usage, 200,
+                      modelUsageRecordBody ? responseBody : undefined,
+                    ),
+                    logger,
+                    modelUsageOneTimeAuthCode,
+                    sidecarForwardedHeaders,
+                  );
+                }
+                : (usage) => { attemptOutputTokens = usage.output_tokens; },
               modelUsageRecordBody,
             );
             const toolStream = createResponseToolTrackingTransformStream((names, agent) => recordUpstreamResponseToolNames(names, agent), attempt.agent);
@@ -3182,9 +3224,28 @@ export default {
         let lastError: unknown;
         for (let i = 0; i < compositeAttempts.length; i++) {
           const attempt = compositeAttempts[i];
+          const attemptStartMs = Date.now();
+          attemptOutputTokens = undefined;
           try {
             logger.info(requestId, `${new URL(attempt.request.url).pathname},${scheduleAliasName ?? compositeAliasName ?? attempt.modelId},${attempt.targetUrl}`);
-            const response = await runAttempt(attempt);
+            let response = await runAttempt(attempt);
+            // Agent-signal history (§3): record the outcome per (client, agent, model)
+            // and mark the response end so a chained Codex/pi request can derive the tool stall.
+            // Recorded when the body finishes (not at headers) so streams are timed correctly;
+            // a returned non-OK response is final here (no retry) and counts as a failure.
+            if (compositeAgentSignals) {
+              const signals = compositeAgentSignals;
+              const responseOk = response.ok;
+              response = wrapResponseOnBodyEnd(response, (end) => {
+                const history = getAgentModelHistory();
+                if (end !== 'cancelled') {
+                  recordAgentModelOutcome(history, signals, attempt.compositeTargetName ?? attempt.modelId ?? 'unknown', responseOk && end === 'complete', Date.now() - attemptStartMs, attemptOutputTokens);
+                }
+                if (signals.conversationKey) {
+                  history.noteResponseEnd(signals.conversationKey, Date.now());
+                }
+              });
+            }
             // Gradual share recovery: a successful primary or fallback attempt
             // doubles its effective share back toward the configured value
             // (symmetric with the halving on failure), so a healthy-again
@@ -3206,6 +3267,11 @@ export default {
             return applyCorsHeaders(await restorePrivacyResponse(response, piiMapping, requestId, logger, attempt.request.signal), attempt.request, env);
           } catch (error) {
             lastError = error;
+            // Agent-signal history: failed samples are counted per model but
+            // excluded from the latency means (plan §3, outlier poisoning).
+            if (compositeAgentSignals) {
+              recordAgentModelOutcome(getAgentModelHistory(), compositeAgentSignals, attempt.compositeTargetName ?? attempt.modelId ?? 'unknown', false, Date.now() - attemptStartMs);
+            }
             // Transport errors (DNS / refused / TLS / abort) arrive as plain
             // Error and would skip the share-decay branch below (which only
             // matches ClaudeProxyError). Classify up-front so a dead target

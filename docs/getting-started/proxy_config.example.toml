@@ -675,6 +675,42 @@ openai-responses   = ["max_tokens_rename"]
 # timeout_ms = 5000                           # default: 5000 for "laya", 30000 for "cloudflare"
 
 # ---------------------------------------------------------------------------
+# Agent-signal composite reordering (opt-in).
+#
+# Design doc: docs/plan-agent-signal-composite-routing.md
+#
+# When enabled, the proxy parses agent hints already present
+# on inbound requests and uses them to reorder a composite alias's candidate
+# targets before the share/fallback attempt loop runs. Signals per client:
+#   - Claude Code: x-claude-code-request-class / -agent-type /
+#     -prev-tool-durations headers (today forwarded upstream but never parsed)
+#   - Codex: `originator` header + User-Agent (client family, exec vs TUI);
+#     tool stalls derived in-proxy from the previous_response_id /
+#     prompt_cache_key chain (response end -> next chained request)
+#   - pi: User-Agent identification; optional hint headers via extension
+# Reorder rules (first match wins, fail-open to static ordering):
+#   compaction/auxiliary request-class  -> cheap/fast targets first
+#   critical_path / near_completion     -> historically fastest targets first
+#   predicted tool stall >= threshold   -> throughput/cheap targets first
+#   fanout_width > 1 + prompt-id        -> rotate the first candidate per prompt
+# History is an in-memory EWMA per (client, agent-type, tool-kind, model);
+# cold start is neutral. Reordering never drops candidates — the fallback
+# loop still tries every target.
+#
+# [agent_routing]
+# enabled = false           # default; opt-in per deployment
+# stall_threshold_s = 2.0   # stall length above which latency is hidden
+#
+# Worked composite example. Needs >= 2 targets; the "cheap/fast" rules match
+# these words in a target's `ability` (case-insensitive): cheap, fast,
+# low-latency, low cost, small, haiku, flash, mini, lite. share / primary /
+# fallback keep working; a matching rule only re-sorts the final order.
+#
+# Add under the existing [composite] table above (do not repeat the header):
+# "code-selector" = {"claude-opus" = {share = 50, ability = "strong reasoning, slow, expensive"}, "claude-sonnet" = {share = 30, ability = "balanced coding model"}, "claude-haiku" = {share = 20, ability = "fast cheap low-latency small model"}, agent_routing = {enabled = true, stall_threshold_s = 3.0}}
+# (agent_routing is optional; enabled = false opts this alias out.)
+
+# ---------------------------------------------------------------------------
 # Passthrough mode — verbatim forwarding of /passthrough/v1/* to configured upstreams.
 # ---------------------------------------------------------------------------
 #

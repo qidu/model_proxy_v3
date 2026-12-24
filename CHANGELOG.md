@@ -5,6 +5,23 @@ Historical changes to `model_proxy_v3`. For current usage documentation, see
 
 ## Latest Changes
 
+### feat(routing): agent-signal composite routing
+
+Implements `docs/plan-agent-signal-composite-routing.md`. Composite aliases can now reorder their target
+candidates using agent-identity and tool-stall signals: the `x-claude-code-*` gateway hint headers
+(`request-class`, `agent-type`, `compaction`, `context-compacted`, `prev-tool-durations`, `prompt-id`), Codex
+client identity (`originator` header / `codex_cli_rs` User-Agent) with in-proxy derived tool-stall timing over
+`previous_response_id` / `prompt_cache_key` chains, pi User-Agent detection, and TokenCake-style
+`vllm_xargs.tokencake` body metadata (`critical_path`, `near_completion`, `fanout_width`, stall estimates).
+Deterministic rules only reorder candidates (never drop): `compaction`/`auxiliary` requests prefer cheap/fast
+targets, critical-path turns prefer the historically fastest target, long predicted stalls prefer
+throughput/cheap targets, and DAG fan-out rotates the first candidate per `prompt-id`. Outcomes are learned in
+an in-memory EWMA history per (client, agent, model) plus a per-tool-kind duration table (alpha 0.5, 4096-key
+LRU, failed samples excluded from latency means). Parsed signals also enrich the `/decision` state. Everything
+fails open to the previous static ordering, and the feature is opt-in via `[agent_routing] enabled = true`
+(per-alias override: `agent_routing = {enabled = false}` inline in the composite entry). Rule hits, parse
+counters, and the history snapshot are exposed on the dashboard (`agentRouting` / `agent_routing` fields).
+
 ### fix(dashboard): preserve non-editable config fields on save
 
 Editing a model entry or composite alias in the dashboard page or TUI no longer drops fields those editors do not

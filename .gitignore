@@ -13,3 +13,10 @@ tests/.fuse_*
 config-dumps/
 tests/scripts/mock_targets.json
 model_proxy_tokens.jsonl
+package-lock.json
+proxy_config.toml
+proxy_config.toml.*
+proxy_config.original.toml
+model_proxy_trajectory.jsonl
+.fast/
+review_fixes.md

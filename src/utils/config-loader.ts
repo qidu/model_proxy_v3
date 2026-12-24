@@ -19,6 +19,7 @@ import { createLogger } from './logger.js';
 import { applySystemKeyStore, findSentinelApiKeys, isStoreKeyInSystem, KeyStoreError, scoreBaseUrlMatch, STORE_KEY_IN_SYSTEM } from './key-store.js';
 import { UPSTREAM_MODES, EMBEDDING_UPSTREAM_MODES } from './upstream-modes.js';
 import { callDecisionApi, adaptToClefRequest, adaptFromClefResponse, type ClefRequest, type ClefChoiceQuestion } from './tool-judge-sidecar.js';
+import type { AgentSignals } from './agent-signals.js';
 
 // Check if we're running in Node.js environment
 const isNodeEnvironment = (typeof process !== 'undefined' && process.versions?.node) ||
@@ -64,6 +65,12 @@ export interface ProxyConfig {
   dashboard?: {
     api_key?: string;
   };
+  /**
+   * Agent-signal composite routing (docs/plan-agent-signal-composite-routing.md).
+   * Opt-in: `[agent_routing] enabled = true` turns it on globally;
+   * `[composite."<alias>".agent_routing]` overrides per alias.
+   */
+  agent_routing?: AgentRoutingConfig;
   /**
    * Privacy filter plugin configuration. When omitted, the plugin is inert
    * (no env-var sidecar URL set either).
@@ -589,12 +596,37 @@ export interface DecisionConfig {
   context_prompts?: number;      // number of recent prompts to include (default: 1)
 }
 
+/**
+ * Agent-signal composite routing (docs/plan-agent-signal-composite-routing.md).
+ * Global `[agent_routing]` enables it for every composite alias;
+ * `[composite."<alias>".agent_routing]` overrides per alias (opt-out).
+ */
+export interface AgentRoutingConfig {
+  enabled?: boolean;             // default: false (opt-in)
+  stall_threshold_s?: number;    // stall rule threshold in seconds (default: 2.0)
+}
+
+export const DEFAULT_AGENT_STALL_THRESHOLD_S = 2.0;
+
+export function resolveAgentRoutingConfig(
+  modelName: string,
+  proxyConfig: ProxyConfig,
+): { enabled: boolean; stallThresholdS: number } {
+  const globalCfg = proxyConfig.agent_routing;
+  const aliasCfg = proxyConfig.composite?.[modelName]?.agent_routing;
+  return {
+    enabled: aliasCfg?.enabled ?? globalCfg?.enabled ?? false,
+    stallThresholdS: aliasCfg?.stall_threshold_s ?? globalCfg?.stall_threshold_s ?? DEFAULT_AGENT_STALL_THRESHOLD_S,
+  };
+}
+
 export interface CompositeModelConfig {
   token_limit?: TokenLimitConfig;
   fusion_options?: FusionOptions;
   toolset?: string[];        // coordinator trigger tool names; absent = default set; [] = any tool
   decision?: DecisionConfig; // decision API config for ability-based target selection
-  [modelName: string]: CompositeTargetConfig | TokenLimitConfig | FusionOptions | string[] | DecisionConfig | undefined;
+  agent_routing?: AgentRoutingConfig; // per-alias agent-signal routing override
+  [modelName: string]: CompositeTargetConfig | TokenLimitConfig | FusionOptions | string[] | DecisionConfig | AgentRoutingConfig | undefined;
 }
 
 export interface CoordinatorPlan {
@@ -638,7 +670,7 @@ export interface ScheduleWindow {
 // (always eligible, used when no other target's windows match "now").
 export type ScheduleConfig = Record<string, ScheduleWindow[]>;
 
-const COMPOSITE_META_KEYS = new Set(['token_limit', 'fusion_options', 'toolset', 'decision']);
+const COMPOSITE_META_KEYS = new Set(['token_limit', 'fusion_options', 'toolset', 'decision', 'agent_routing']);
 
 function getCompositeTargetEntries(config: CompositeModelConfig | undefined): Array<[string, CompositeTargetConfig]> {
   return Object.entries(config || {}).filter(([key]) => !COMPOSITE_META_KEYS.has(key)) as Array<[string, CompositeTargetConfig]>;
@@ -1000,6 +1032,8 @@ export interface DecisionRequestContext {
   tools?: Array<{ name: string; description?: string }>;
   /** Request ID for logging */
   requestId?: string;
+  /** Parsed agent signals (request-class, agent-type, predicted stall), when agent routing parsed them */
+  agentSignals?: AgentSignals;
 }
 
 /**
@@ -1134,6 +1168,20 @@ export function buildDecisionState(
   if (context.recentToolCalls && context.recentToolCalls.length > 0) {
     for (const call of context.recentToolCalls.slice(-5)) {
       lines.push(`- Assistant called: ${call.name}(${JSON.stringify(call.args)})`);
+    }
+  }
+
+  // Agent signals (request-class, agent-type, stall/critical-path hints)
+  if (context.agentSignals) {
+    const s = context.agentSignals;
+    const parts: string[] = [];
+    if (s.requestClass) parts.push(`class=${s.requestClass}`);
+    if (s.agentType) parts.push(`agent=${s.agentType}`);
+    if (s.criticalPath) parts.push('critical-path');
+    if (s.nearCompletion) parts.push('near-completion');
+    if (s.predictedStallS !== undefined) parts.push(`predicted-stall=${s.predictedStallS}s`);
+    if (parts.length > 0) {
+      lines.push(`Agent signals: ${parts.join(' ')}`);
     }
   }
 
@@ -1765,6 +1813,18 @@ function parseCompositeModelConfig(rawValue: string): CompositeModelConfig {
             (config as any)._invalidDecision = true;
           }
         } catch { /* ignore malformed decision */ }
+      } else if (match[1].trim() === 'agent_routing') {
+        // Parse agent_routing object: {enabled = true, stall_threshold_s = 2.0}
+        const inner = match[2].trim().slice(1, -1);
+        const agentRouting: AgentRoutingConfig = {};
+        const enabledMatch = inner.match(/(?:^|,)\s*"?enabled"?\s*[=:]\s*(true|false)/);
+        if (enabledMatch) agentRouting.enabled = enabledMatch[1] === 'true';
+        const stallMatch = inner.match(/(?:^|,)\s*"?stall_threshold_s"?\s*[=:]\s*([\d.]+)/);
+        if (stallMatch) {
+          const n = Number(stallMatch[1]);
+          if (Number.isFinite(n) && n >= 0) agentRouting.stall_threshold_s = n;
+        }
+        config.agent_routing = agentRouting;
       } else if (match[1].trim() === 'token_limit') {
         // Parse the nested token_limit object: {num = ..., duration = "..."} or {"num": ..., "duration": "..."}
         const inner = match[2].trim().slice(1, -1);
@@ -2086,6 +2146,13 @@ function serializeCompositeModelConfig(config: CompositeModelConfig): string {
     if (d.timeout_ms !== undefined) fields.push(`timeout_ms = ${d.timeout_ms}`);
     if (d.context_prompts !== undefined) fields.push(`context_prompts = ${d.context_prompts}`);
     entries.push(`decision = {${fields.join(', ')}}`);
+  }
+  if (config.agent_routing && typeof config.agent_routing === 'object') {
+    const ar = config.agent_routing;
+    const fields: string[] = [];
+    if (ar.enabled !== undefined) fields.push(`enabled = ${ar.enabled}`);
+    if (ar.stall_threshold_s !== undefined) fields.push(`stall_threshold_s = ${ar.stall_threshold_s}`);
+    if (fields.length > 0) entries.push(`agent_routing = {${fields.join(', ')}}`);
   }
   for (const [modelName, targetConfig] of getCompositeTargetEntries(config)) {
     const serializedTarget = serializeCompositeTargetConfig((targetConfig || {}) as CompositeTargetConfig);
@@ -2957,6 +3024,14 @@ export function serializeProxyConfigToml(config: ProxyConfig): string {
     lines.push('');
   }
 
+  if (config.agent_routing) {
+    const ar = config.agent_routing;
+    lines.push('[agent_routing]');
+    if (ar.enabled !== undefined) lines.push(`enabled = ${ar.enabled}`);
+    if (ar.stall_threshold_s !== undefined) lines.push(`stall_threshold_s = ${ar.stall_threshold_s}`);
+    lines.push('');
+  }
+
   if (config.spool) {
     const sp = config.spool;
     lines.push('[spool]');
@@ -3459,6 +3534,10 @@ export function parseSimpleToml(content: string): ProxyConfig {
         currentSection = 'dashboard';
         currentCategory = null;
         config.dashboard = {};
+      } else if (parts[0] === 'agent_routing') {
+        currentSection = 'agent_routing';
+        currentCategory = null;
+        config.agent_routing = {};
       } else if (parts[0] === 'remote') {
         if (parts[1] === 'authentication' || parts[1] === 'recording') {
           console.warn(`[config] [remote.${parts[1]}] is removed — use the flat [remote] table with prefixed keys (auth_* / record_* / dispatch_*) instead. Keys under this section are IGNORED.`);
@@ -3975,6 +4054,12 @@ export function parseSimpleToml(content: string): ProxyConfig {
         } else if (cleanKey === 'image_encode' && typeof cleanValueAny === 'string') {
           config.fetch.image_encode = cleanValueAny;
         }
+      } else if (currentSection === 'agent_routing' && config.agent_routing) {
+        if (cleanKey === 'enabled' && typeof cleanValueAny === 'boolean') {
+          config.agent_routing.enabled = cleanValueAny;
+        } else if (cleanKey === 'stall_threshold_s' && typeof cleanValueAny === 'number' && cleanValueAny >= 0) {
+          config.agent_routing.stall_threshold_s = cleanValueAny;
+        }
       } else if (currentSection === 'spool' && config.spool) {
         if (cleanKey === 'enabled' && typeof cleanValueAny === 'boolean') {
           config.spool.enabled = cleanValueAny;
@@ -4204,6 +4289,16 @@ function sanitizeCompositeConfig(composite: ProxyConfig['composite']): Record<st
     const rawToolset = (targets as CompositeModelConfig).toolset;
     if (Array.isArray(rawToolset)) {
       safeTargets.toolset = rawToolset.filter((t): t is string => typeof t === 'string');
+    }
+
+    // Preserve agent_routing (per-alias agent-signal routing override)
+    const rawAgentRouting = (targets as CompositeModelConfig).agent_routing;
+    if (rawAgentRouting && typeof rawAgentRouting === 'object' && !Array.isArray(rawAgentRouting)) {
+      const ar = rawAgentRouting as Record<string, unknown>;
+      const agentRouting: AgentRoutingConfig = {};
+      if (typeof ar.enabled === 'boolean') agentRouting.enabled = ar.enabled;
+      if (typeof ar.stall_threshold_s === 'number' && Number.isFinite(ar.stall_threshold_s) && ar.stall_threshold_s >= 0) agentRouting.stall_threshold_s = ar.stall_threshold_s;
+      safeTargets.agent_routing = agentRouting;
     }
 
     // Preserve fusion_options
@@ -4439,6 +4534,11 @@ function validateAndNormalizeComposite(payload: unknown): Record<string, Composi
         // the saved value from the base config after validation.
         continue;
       }
+      if (key === 'agent_routing') {
+        // Same as decision: not dashboard-editable, re-attached from the base
+        // config by mergeCompositePreservingHiddenFields.
+        continue;
+      }
 
       if (!isPlainObject(rawValue)) {
         throw new Error(`Invalid composite target config for: ${alias}.${key}`);
@@ -4654,6 +4754,9 @@ function mergeCompositePreservingHiddenFields(
     if (nextTargets.decision === undefined && baseAlias.decision !== undefined) {
       nextTargets.decision = { ...(baseAlias.decision as DecisionConfig) };
     }
+    if (nextTargets.agent_routing === undefined && baseAlias.agent_routing !== undefined) {
+      nextTargets.agent_routing = { ...(baseAlias.agent_routing as AgentRoutingConfig) };
+    }
     if (nextTargets.toolset === undefined && Array.isArray(baseAlias.toolset)) {
       nextTargets.toolset = [...baseAlias.toolset];
     }
@@ -4766,6 +4869,10 @@ function cloneCompositeConfig(composite: ProxyConfig['composite']): Record<strin
       const decision = (targets as CompositeModelConfig).decision;
       if (decision && typeof decision === 'object') {
         nextTargets.decision = { ...(decision as DecisionConfig) };
+      }
+      const agentRouting = (targets as CompositeModelConfig).agent_routing;
+      if (agentRouting && typeof agentRouting === 'object') {
+        nextTargets.agent_routing = { ...(agentRouting as AgentRoutingConfig) };
       }
       for (const [targetModel, config] of Object.entries(targets as Record<string, unknown>)) {
         if (COMPOSITE_META_KEYS.has(targetModel)) {

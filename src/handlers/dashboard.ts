@@ -53,6 +53,7 @@ import {
   unblockTool,
   getPrivacyKeysDetected,
 } from '../utils/dashboard-stats.js';
+import { getAgentRoutingStats } from '../utils/agent-signals.js';
 import { formatApiKeyForUpstream } from '../utils/routing.js';
 import { buildTestToolRequest } from '../utils/model-test.js';
 import { UPSTREAM_MODES, EMBEDDING_UPSTREAM_MODES } from '../utils/upstream-modes.js';
@@ -110,6 +111,7 @@ export interface DashboardSnapshot {
   tokenHeatmap: ReturnType<typeof getTokenHeatmapStatsDesc>;
   tokenHeatmapMonthly: ReturnType<typeof getTokenHeatmapStatsMonthly>;
   privacyKeysDetected: number;
+  agentRouting: ReturnType<typeof getAgentRoutingStats>;
   compositeLimitWindows: ReturnType<typeof getCompositeLimitWindowsSnapshot>;
   compositeResolved: Array<{
     alias: string;
@@ -197,6 +199,7 @@ export function getDashboardSnapshot(proxyConfig: ProxyConfig, env: Env): Dashbo
     tokenHeatmap: getTokenHeatmapStatsDesc(),
     tokenHeatmapMonthly: getTokenHeatmapStatsMonthly(),
     privacyKeysDetected: getPrivacyKeysDetected(),
+    agentRouting: getAgentRoutingStats(),
     compositeLimitWindows: getCompositeLimitWindowsSnapshot(),
     compositeResolved,
     scheduleResolved,
@@ -3695,6 +3698,7 @@ export function handleDashboardRequestStats(proxyConfig: ProxyConfig): Response 
     endpoint_timings: getRequestEndpointTimingStatsDesc(),
     model_timings: getRequestModelTimingStatsDesc(),
     privacy_keys_detected: getPrivacyKeysDetected(),
+    agent_routing: getAgentRoutingStats(),
     toolJudgeSidecar,
   });
 }
