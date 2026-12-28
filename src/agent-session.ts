@@ -1288,14 +1288,31 @@ export async function loadSelectedSkills(workDir: string, candidates: SkillCandi
   return formatted.join('\n\n');
 }
 
-/** Cheap availability probe for the `skills` CLI (vercel-labs/skills). Gates whether
- *  find_skill/add_skill are exposed at all — Rule 8: don't ship tools that are present
- *  but always fail. */
-function probeSkillsCli(workDir: string): Promise<boolean> {
+export const SKILLS_CLI_PROBE_ARGS = ['--no-install', '--offline', '--', 'skills', '--version'] as const;
+
+export interface ProbeSkillsCliOptions {
+  signal?: AbortSignal;
+  execFileFn?: typeof execFile;
+}
+
+/** Cheap offline availability probe for the `skills` CLI (vercel-labs/skills).
+ *  Uses `--no-install --offline` so npm never fetches from the registry: in
+ *  npm 7+, `--no-install` alone maps to `--yes=false` and still performs a
+ *  registry manifest lookup before refusing to install (5–15s on cold cache /
+ *  offline). Gates whether find_skill/add_skill are exposed at all — Rule 8:
+ *  don't ship tools that are present but always fail. */
+export function probeSkillsCli(workDir: string, options?: ProbeSkillsCliOptions): Promise<boolean> {
+  if (options?.signal?.aborted) return Promise.resolve(false);
+  const run = options?.execFileFn ?? execFile;
   return new Promise((resolvePromise) => {
-    execFile('npx', ['skills', '--version'], { cwd: workDir, timeout: 15_000 }, (error) => {
-      resolvePromise(!error);
-    });
+    run(
+      'npx',
+      [...SKILLS_CLI_PROBE_ARGS],
+      { cwd: workDir, timeout: 15_000, signal: options?.signal },
+      (error) => {
+        resolvePromise(!error);
+      },
+    );
   });
 }
 
@@ -1644,9 +1661,11 @@ export async function startAgentSession(source: AgentSessionSource): Promise<voi
     originalConsoleLog(dim(`[TRAJ] Recording session trajectory to ${trajectoryLogPath}`));
   }
 
+  const probeAbort = new AbortController();
   try {
-    await runAgentSession(source);
+    await runAgentSession(source, probeAbort);
   } finally {
+    probeAbort.abort();
     if (source.prompt !== undefined) clearAgentTitle();
     if (trajectoryEnabled) {
       console.log = originalConsoleLog;
@@ -1657,10 +1676,10 @@ export async function startAgentSession(source: AgentSessionSource): Promise<voi
 }
 
 /** The actual session flow, split out from startAgentSession so TRAJ's console
- *  patching (which must wrap every exit path, including early returns below)
- *  stays in one try/finally at the outer call site instead of being duplicated
- *  at each return. */
-async function runAgentSession(source: AgentSessionSource): Promise<void> {
+ *  patching and background probe abort (which must wrap every exit path,
+ *  including early returns below) stay in one try/finally at the outer call
+ *  site instead of being duplicated at each return. */
+async function runAgentSession(source: AgentSessionSource, probeAbort: AbortController): Promise<void> {
   const { env, loadConfig, port } = source;
   const headless = source.model !== undefined || source.prompt !== undefined;
   if (headless && (!source.model?.trim() || !source.prompt?.trim())) {
@@ -1705,6 +1724,11 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
   if (fallbackNotice) {
     console.log(dim(fallbackNotice));
   }
+  // Start probing the `skills` CLI as soon as workDir is known so it overlaps
+  // with prompt/skill discovery, skill multi-select, config loading, and model
+  // selection. Consumed only when constructing the Pi engine below.
+  const skillsCliProbePromise: Promise<boolean> | null =
+    engineKind === 'pi' ? probeSkillsCli(workDir, { signal: probeAbort.signal }) : null;
   const projectInstructions = engineKind === 'freehand' ? await loadProjectInstructions(workDir) : '';
   const baseSystemPrompt = engineKind === 'pi' ? await loadSystemPrompt(workDir) : '';
   if (!headless && engineKind === 'pi') console.log(dim('[proxy] checking global/project skills...'));
@@ -1728,19 +1752,6 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
     startupSkills = await loadSelectedSkills(workDir, skillCandidates, selected);
   }
   const systemPrompt = startupSkills ? `${baseSystemPrompt}\n\n${startupSkills}` : baseSystemPrompt;
-
-  let skillsCliAvailable = false;
-  if (engineKind === 'pi') {
-    // npx has to resolve the "skills" package even when it's installed locally,
-    // which can take a few seconds with no output of its own — print a notice
-    // first so this doesn't look like a silent hang (Rule 8).
-    console.log(dim('[proxy] checking "skills" CLI...'));
-    skillsCliAvailable = await probeSkillsCli(workDir);
-    if (!skillsCliAvailable) {
-      console.log(dim('[WARN] "skills" CLI not found (npx skills --version failed) — find_skill/add_skill tools disabled for this session.'));
-      console.log(dim('       To enable them: run `npm install skills`, then verify with `npx skills find <query>`.'));
-    }
-  }
 
   const config = await loadConfig();
   const aliases = getConfiguredModelIds(config);
@@ -1825,6 +1836,21 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
   });
   models.setProvider(provider);
 
+  let resolvedSkillsCliAvailable: boolean | null = null;
+  const resolveSkillsCliAvailable = async (): Promise<boolean> => {
+    if (resolvedSkillsCliAvailable !== null) return resolvedSkillsCliAvailable;
+    if (!skillsCliProbePromise) {
+      resolvedSkillsCliAvailable = false;
+      return false;
+    }
+    resolvedSkillsCliAvailable = await skillsCliProbePromise;
+    if (!resolvedSkillsCliAvailable) {
+      console.log(dim('[WARN] "skills" CLI not found (npx --no-install --offline skills --version failed) — find_skill/add_skill tools disabled for this session.'));
+      console.log(dim('       To enable them: run `npm install skills`, then verify with `npx skills find <query>`.'));
+    }
+    return resolvedSkillsCliAvailable;
+  };
+
   const buildSessionEngine = async (alias: string, api: ProxyApiType): Promise<SessionEngine> => {
     if (engineKind === 'freehand') {
       return createFreehandSessionEngine({
@@ -1836,6 +1862,7 @@ async function runAgentSession(source: AgentSessionSource): Promise<void> {
         projectInstructions,
       });
     }
+    const skillsCliAvailable = await resolveSkillsCliAvailable();
     const sessionModels = createModels();
     sessionModels.setProvider(provider);
     return createPiSessionEngine({

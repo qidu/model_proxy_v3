@@ -7,6 +7,8 @@ import { join, resolve } from 'node:path';
 import {
   gatherSkillCandidates,
   loadSelectedSkills,
+  probeSkillsCli,
+  SKILLS_CLI_PROBE_ARGS,
   snapshotWorkDir,
   diffWorkDirSnapshots,
   parseBudget,
@@ -1189,8 +1191,67 @@ describe('startAgentSession cancellation', () => {
   });
 });
 
+describe('probeSkillsCli', () => {
+  it('invokes npx with --no-install --offline and passes cwd, timeout, and signal', async () => {
+    const calls: Array<{ file: string; args: readonly string[]; options: any }> = [];
+    const controller = new AbortController();
+    const fakeExec = ((file: string, args: readonly string[], options: any, cb: (err: Error | null) => void) => {
+      calls.push({ file, args, options });
+      cb(null);
+      return {} as any;
+    }) as any;
+
+    const ok = await probeSkillsCli(workDir, { signal: controller.signal, execFileFn: fakeExec });
+    assert.equal(ok, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].file, 'npx');
+    assert.deepEqual(calls[0].args, ['--no-install', '--offline', '--', 'skills', '--version']);
+    assert.deepEqual(calls[0].args, [...SKILLS_CLI_PROBE_ARGS]);
+    assert.equal(calls[0].options.cwd, workDir);
+    assert.equal(calls[0].options.timeout, 15_000);
+    assert.equal(calls[0].options.signal, controller.signal);
+  });
+
+  it('returns false when execFile reports an error', async () => {
+    const fakeExec = ((_file: string, _args: readonly string[], _options: any, cb: (err: Error | null) => void) => {
+      cb(new Error('ENOTCACHED'));
+      return {} as any;
+    }) as any;
+
+    const ok = await probeSkillsCli(workDir, { execFileFn: fakeExec });
+    assert.equal(ok, false);
+  });
+
+  it('returns false immediately without spawning when signal is already aborted', async () => {
+    let called = false;
+    const controller = new AbortController();
+    controller.abort();
+    const fakeExec = (() => {
+      called = true;
+      return {} as any;
+    }) as any;
+
+    const ok = await probeSkillsCli(workDir, { signal: controller.signal, execFileFn: fakeExec });
+    assert.equal(ok, false);
+    assert.equal(called, false);
+  });
+
+  it('detects a locally installed skills binary offline without hitting the network', { timeout: 5000 }, async () => {
+    if (IS_WIN32) return;
+    const { chmodSync } = await import('node:fs');
+    const localBinDir = join(workDir, 'node_modules', '.bin');
+    mkdirSync(localBinDir, { recursive: true });
+    const skillsBin = join(localBinDir, 'skills');
+    writeFileSync(skillsBin, '#!/bin/sh\necho "1.0.0"\n');
+    chmodSync(skillsBin, 0o755);
+
+    const ok = await probeSkillsCli(workDir);
+    assert.equal(ok, true);
+  });
+});
+
 describe('startAgentSession startup validation', () => {
-  it('submits a working directory, probes skills locally, and aborts cleanly with no models', { timeout: 5000 }, async () => {
+  it('submits a working directory, overlaps offline skills probe, and reaches model-config check without blocking', { timeout: 5000 }, async () => {
     const { ProcessTerminal } = await import('@earendil-works/pi-tui');
     const { chmodSync } = await import('node:fs');
     const originalLog = console.log;
@@ -1213,7 +1274,15 @@ describe('startAgentSession startup validation', () => {
     const mockBin = join(workDir, 'mock-bin');
     mkdirSync(mockBin);
     const npxPath = join(mockBin, process.platform === 'win32' ? 'npx.cmd' : 'npx');
-    writeFileSync(npxPath, process.platform === 'win32' ? '@echo off\r\nexit /b 1\r\n' : '#!/bin/sh\nexit 1\n');
+    // Sleep 10s so we prove startup doesn't wait for the probe before loading
+    // config / aborting on missing models, and that early exit aborts the
+    // in-flight probe cleanly.
+    writeFileSync(
+      npxPath,
+      process.platform === 'win32'
+        ? '@echo off\r\nexit /b 1\r\n'
+        : '#!/bin/sh\nsleep 10\nexit 1\n',
+    );
     chmodSync(npxPath, 0o755);
     process.env.PATH = `${mockBin}${process.platform === 'win32' ? ';' : ':'}${originalPath ?? ''}`;
     process.env.TRAJ = '0';
@@ -1236,6 +1305,7 @@ describe('startAgentSession startup validation', () => {
 
     try {
       const { startAgentSession } = await import('../../src/agent-session.js');
+      const startedAt = Date.now();
       const session = startAgentSession({
         env: {},
         port: 1,
@@ -1263,10 +1333,13 @@ describe('startAgentSession startup validation', () => {
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
       await session;
+      const elapsedMs = Date.now() - startedAt;
 
       assert.equal(configLoads, 1);
       assert.equal(fetchCalls, 0);
-      assert.ok(logs.some((line) => line.includes('skills" CLI not found')));
+      assert.ok(elapsedMs < 4000, `expected early abort not to wait on 10s probe, took ${elapsedMs}ms`);
+      assert.ok(!logs.some((line) => line.includes('checking "skills" CLI')), 'must not print blocking skills probe notice');
+      assert.ok(!logs.some((line) => line.includes('skills" CLI not found')), 'probe result must not be awaited before engine construction');
       assert.ok(errors.some((line) => line.includes('No models configured')));
       assert.equal(terminalStarts, terminalStops, 'every prompt screen must be stopped');
       assert.ok(terminalStarts >= 1);
@@ -1283,12 +1356,111 @@ describe('startAgentSession startup validation', () => {
       else process.env.TRAJ = originalTraj;
     }
   });
+
+  it('reaches the model picker without waiting on a slow skills CLI probe', { timeout: 5000 }, async () => {
+    const { ProcessTerminal } = await import('@earendil-works/pi-tui');
+    const { chmodSync } = await import('node:fs');
+    const originalLog = console.log;
+    const originalError = console.error;
+    const originalTerminalStart = ProcessTerminal.prototype.start;
+    const originalTerminalStop = ProcessTerminal.prototype.stop;
+    const originalTerminalWrite = ProcessTerminal.prototype.write;
+    const originalPath = process.env.PATH;
+    const originalTraj = process.env.TRAJ;
+    const terminalOutput: string[] = [];
+    let terminalInput: ((data: string) => void) | undefined;
+    let terminalStarts = 0;
+    let terminalStops = 0;
+
+    const mockBin = join(workDir, 'mock-bin');
+    mkdirSync(mockBin);
+    const npxPath = join(mockBin, process.platform === 'win32' ? 'npx.cmd' : 'npx');
+    writeFileSync(
+      npxPath,
+      process.platform === 'win32'
+        ? '@echo off\r\nexit /b 1\r\n'
+        : '#!/bin/sh\nsleep 10\nexit 1\n',
+    );
+    chmodSync(npxPath, 0o755);
+    process.env.PATH = `${mockBin}${process.platform === 'win32' ? ';' : ':'}${originalPath ?? ''}`;
+    process.env.TRAJ = '0';
+    console.log = () => {};
+    console.error = () => {};
+    ProcessTerminal.prototype.start = function (onInput) {
+      terminalStarts += 1;
+      terminalInput = onInput;
+    };
+    ProcessTerminal.prototype.stop = function () {
+      terminalStops += 1;
+    };
+    ProcessTerminal.prototype.write = function (data) {
+      terminalOutput.push(data);
+    };
+
+    try {
+      const { startAgentSession } = await import('../../src/agent-session.js');
+      const startedAt = Date.now();
+      const session = startAgentSession({
+        env: {},
+        port: 1,
+        loadConfig: async () => ({
+          models: {
+            default: {
+              base_url: 'http://127.0.0.1:1',
+              upstream_mode: 'anthropic-messages',
+              api_key: 'test-key',
+              sample: { target: 'sample-upstream' },
+            },
+          },
+        }),
+      });
+
+      for (let attempt = 0; attempt < 200 && !terminalOutput.join('').includes('Working directory'); attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      terminalInput!('\x15');
+      terminalInput!(workDir);
+      terminalInput!('\r');
+
+      let confirmedSkills = false;
+      let sawModelPicker = false;
+      for (let attempt = 0; attempt < 400; attempt += 1) {
+        const rendered = terminalOutput.join('');
+        if (!confirmedSkills && rendered.includes('Select skills to load')) {
+          terminalInput!('\r');
+          confirmedSkills = true;
+        }
+        if (rendered.includes('Select a model')) {
+          sawModelPicker = true;
+          terminalInput!('\x1b'); // Esc to cancel at model picker
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      await session;
+      const elapsedMs = Date.now() - startedAt;
+
+      assert.equal(sawModelPicker, true, 'model picker must render without waiting for skills probe');
+      assert.ok(elapsedMs < 4000, `expected model picker + cancel not to wait on 10s probe, took ${elapsedMs}ms`);
+      assert.equal(terminalStarts, terminalStops);
+    } finally {
+      ProcessTerminal.prototype.start = originalTerminalStart;
+      ProcessTerminal.prototype.stop = originalTerminalStop;
+      ProcessTerminal.prototype.write = originalTerminalWrite;
+      console.log = originalLog;
+      console.error = originalError;
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+      if (originalTraj === undefined) delete process.env.TRAJ;
+      else process.env.TRAJ = originalTraj;
+    }
+  });
 });
 
 describe('startAgentSession non-TUI mode', () => {
   it('runs the requested model and prompt over loopback HTTP and prints only the reply to stdout', { timeout: 5000 }, async () => {
     const { createServer } = await import('node:http');
-    const { chmodSync } = await import('node:fs');
+    const { chmodSync, readFileSync } = await import('node:fs');
     const { ProcessTerminal } = await import('@earendil-works/pi-tui');
     const originalLog = console.log;
     const originalError = console.error;
@@ -1302,10 +1474,16 @@ describe('startAgentSession non-TUI mode', () => {
     const requests: Array<{ path: string; body: any }> = [];
     let terminalStarts = 0;
 
+    const probeArgsFile = join(workDir, 'headless-npx-args.txt');
     const mockBin = join(workDir, 'mock-bin');
     mkdirSync(mockBin);
     const npxPath = join(mockBin, process.platform === 'win32' ? 'npx.cmd' : 'npx');
-    writeFileSync(npxPath, process.platform === 'win32' ? '@echo off\r\nexit /b 1\r\n' : '#!/bin/sh\nexit 1\n');
+    writeFileSync(
+      npxPath,
+      process.platform === 'win32'
+        ? `@echo off\r\necho %* > "${probeArgsFile}"\r\nexit /b 1\r\n`
+        : `#!/bin/sh\nprintf '%s\\n' "$*" > "${probeArgsFile}"\nexit 1\n`,
+    );
     chmodSync(npxPath, 0o755);
     process.env.PATH = `${mockBin}${process.platform === 'win32' ? ';' : ':'}${originalPath ?? ''}`;
     process.env.TRAJ = '0';
@@ -1386,7 +1564,14 @@ describe('startAgentSession non-TUI mode', () => {
       assert.equal(requests[0].body.model, 'sample');
       assert.equal(requests[0].body.messages.at(-1).content[0].text, 'Run this task');
       assert.ok(requests[0].body.tools.some((tool: { name: string }) => tool.name === 'read_file'));
+      assert.ok(!requests[0].body.tools.some((tool: { name: string }) => tool.name === 'find_skill' || tool.name === 'add_skill'));
       assert.ok(logs.some((line) => line.includes('No OS-level sandbox')));
+      assert.equal(
+        logs.filter((line) => line.includes('skills" CLI not found')).length,
+        1,
+        'skills CLI unavailable warning must be emitted exactly once across engine builds',
+      );
+      assert.match(readFileSync(probeArgsFile, 'utf8').trim(), /--no-install --offline -- skills --version/);
     } finally {
       ProcessTerminal.prototype.start = originalTerminalStart;
       console.log = originalLog;

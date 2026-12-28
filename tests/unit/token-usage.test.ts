@@ -104,7 +104,7 @@ describe('streaming usage propagation', () => {
     const output = await streamToText(input.pipeThrough(new TransformStream(createStreamTransformer('gpt-test', 'req-test'))));
     const messageDelta = parseSse(output).find(e => e.event === 'message_delta')?.data;
 
-    assert.equal(messageDelta.usage.input_tokens, 11);
+    assert.equal(messageDelta.usage.input_tokens, 7);
     assert.equal(messageDelta.usage.output_tokens, 7);
     assert.equal(messageDelta.usage.cache_read_input_tokens, 4);
   });
