@@ -5,6 +5,10 @@ Historical changes to `model_proxy_v3`. For current usage documentation, see
 
 ## Latest Changes
 
+### fix(messages): sequence OpenAI reasoning, text, and tool stream blocks
+
+OpenAI Completions SSE converted to Anthropic Messages (`src/converters/streaming.ts`) now opens content blocks lazily and closes each block before switching types. Empty `content` on reasoning frames no longer creates a text block, dedicated reasoning no longer leaks into subsequent visible text, reasoning/signature deltas are processed before text on shared chunks, thinking `signature_delta` omits the non-spec inner `index`, `message_start` includes `stop_sequence: null`, unclosed inline `<think>` content flushes on `[DONE]`, tool-only streams start directly with `tool_use` before argument deltas, parallel/interleaved `tool_calls` buffer secondary calls so deltas never target an already-stopped block, and SSE parsing accepts space-less `data:` lines, trailing `[DONE]` without newline, and surfaces mid-stream upstream `error` payloads loudly.
+
 ### feat(routing): agent-signal composite routing
 
 Implements `docs/plan-agent-signal-composite-routing.md`. Composite aliases can now reorder their target
