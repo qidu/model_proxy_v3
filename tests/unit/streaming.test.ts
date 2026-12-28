@@ -111,6 +111,8 @@ describe('createStreamTransformer — lifecycle framing', () => {
     assert.equal(events[0].event, 'message_start');
     assert.equal(events[0].data.message.id, 'req-1');
     assert.equal(events[0].data.message.model, 'model-a');
+    assert.equal(events[0].data.message.stop_reason, null);
+    assert.equal(events[0].data.message.stop_sequence, null);
     assert.equal(events[1].event, 'content_block_start');
     assert.equal(events[1].data.index, 0);
     assert.equal(events[1].data.content_block.type, 'text');
@@ -118,6 +120,20 @@ describe('createStreamTransformer — lifecycle framing', () => {
 
   it('emits message_stop last and terminates on [DONE]', async () => {
     const events = await runTransformer([oa({ content: 'hi' }), DONE]);
+    assert.equal(events[events.length - 1].event, 'message_stop');
+  });
+
+  it('accepts SSE data lines without a leading space and [DONE] without a trailing newline', async () => {
+    const events = await runTransformer([
+      `data:${JSON.stringify({ choices: [{ delta: { content: 'hi' }, index: 0, finish_reason: null }] })}\r\n\r\n`,
+      `data:${JSON.stringify({ choices: [{ delta: {}, index: 0, finish_reason: 'stop' }] })}\n`,
+      'data:[DONE]',
+    ]);
+    const text = events
+      .filter(e => e.event === 'content_block_delta' && e.data.delta.type === 'text_delta')
+      .map(e => e.data.delta.text)
+      .join('');
+    assert.equal(text, 'hi');
     assert.equal(events[events.length - 1].event, 'message_stop');
   });
 });
@@ -192,7 +208,16 @@ describe('createStreamTransformer — tool calls', () => {
     assert.ok(start, 'tool_use content_block_start emitted');
     assert.equal(start!.data.content_block.id, 'call_1');
     assert.equal(start!.data.content_block.name, 'search');
-    assert.equal(start!.data.index, 1, 'tool block sits at index 1 after text block 0');
+    assert.equal(start!.data.index, 0, 'tool-only stream starts with the tool block');
+    assert.equal(
+      events.some(e => e.event === 'content_block_start' && e.data.content_block.type === 'text'),
+      false,
+      'tool-only stream does not create an empty text block',
+    );
+
+    const startPosition = events.indexOf(start!);
+    const firstJsonDelta = events.findIndex(e => e.event === 'content_block_delta' && e.data.delta.type === 'input_json_delta');
+    assert.ok(firstJsonDelta > startPosition, 'tool block starts before its first argument delta');
 
     const jsonDeltas = events
       .filter(e => e.event === 'content_block_delta' && e.data.delta.type === 'input_json_delta')
@@ -212,9 +237,142 @@ describe('createStreamTransformer — tool calls', () => {
     const md = events.find(e => e.event === 'message_delta');
     assert.equal(md!.data.delta.stop_reason, 'tool_use');
   });
+
+  it('sequences parallel interleaved tool_calls without emitting deltas after content_block_stop', async () => {
+    const events = await runTransformer([
+      oa({
+        tool_calls: [
+          { index: 0, id: 'call_0', function: { name: 'get_weather', arguments: '{"city":' } },
+          { index: 1, id: 'call_1', function: { name: 'get_time', arguments: '{"tz":' } },
+        ],
+      }),
+      oa({ tool_calls: [{ index: 1, function: { arguments: '"UTC"}' } }] }),
+      oa({ tool_calls: [{ index: 0, function: { arguments: '"NYC"}' } }] }),
+      finalThenDone('tool_calls'),
+    ]);
+
+    const blockEvents = events.filter(e => e.event.startsWith('content_block_'));
+    assert.deepEqual(
+      blockEvents.map(e => ({
+        event: e.event,
+        index: e.data.index,
+        id: e.data.content_block?.id,
+        name: e.data.content_block?.name,
+        partial_json: e.data.delta?.partial_json,
+      })),
+      [
+        { event: 'content_block_start', index: 0, id: 'call_0', name: 'get_weather', partial_json: undefined },
+        { event: 'content_block_delta', index: 0, id: undefined, name: undefined, partial_json: '{"city":' },
+        { event: 'content_block_delta', index: 0, id: undefined, name: undefined, partial_json: '"NYC"}' },
+        { event: 'content_block_stop', index: 0, id: undefined, name: undefined, partial_json: undefined },
+        { event: 'content_block_start', index: 1, id: 'call_1', name: 'get_time', partial_json: undefined },
+        { event: 'content_block_delta', index: 1, id: undefined, name: undefined, partial_json: '{"tz":"UTC"}' },
+        { event: 'content_block_stop', index: 1, id: undefined, name: undefined, partial_json: undefined },
+      ],
+    );
+  });
+
+  it('retains tool arguments streamed before both id and name arrive', async () => {
+    const events = await runTransformer([
+      oa({ tool_calls: [{ index: 0, id: 'call_1', function: { arguments: '{"a":' } }] }),
+      oa({ tool_calls: [{ index: 0, function: { name: 'calc', arguments: '1}' } }] }),
+      finalThenDone('tool_calls'),
+    ]);
+
+    const blockEvents = events.filter(e => e.event.startsWith('content_block_'));
+    assert.deepEqual(
+      blockEvents.map(e => [e.event, e.data.index, e.data.content_block?.name ?? e.data.delta?.partial_json]),
+      [
+        ['content_block_start', 0, 'calc'],
+        ['content_block_delta', 0, '{"a":1}'],
+        ['content_block_stop', 0, undefined],
+      ],
+    );
+  });
+
+  it('closes a preceding text block before opening a tool block', async () => {
+    const events = await runTransformer([
+      oa({ content: 'Checking...' }),
+      oa({ tool_calls: [{ index: 0, id: 'call_1', function: { name: 'search', arguments: '{}' } }] }),
+      finalThenDone('tool_calls'),
+    ]);
+
+    const blockEvents = events.filter(e => e.event.startsWith('content_block_'));
+    assert.deepEqual(
+      blockEvents.map(e => [e.event, e.data.index, e.data.content_block?.type ?? e.data.delta?.type]),
+      [
+        ['content_block_start', 0, 'text'],
+        ['content_block_delta', 0, 'text_delta'],
+        ['content_block_stop', 0, undefined],
+        ['content_block_start', 1, 'tool_use'],
+        ['content_block_delta', 1, 'input_json_delta'],
+        ['content_block_stop', 1, undefined],
+      ],
+    );
+  });
 });
 
 describe('createStreamTransformer — reasoning / thinking', () => {
+  it('ignores empty content on reasoning frames without creating a text block', async () => {
+    const events = await runTransformer([
+      oa({ reasoning_content: 'step one ', content: '' }),
+      oa({ reasoning_content: 'step two', content: '' }),
+      finalThenDone('stop'),
+    ]);
+
+    assert.equal(events.some(e => e.data.delta?.type === 'text_delta'), false);
+    assert.equal(events.some(e => e.data.content_block?.type === 'text'), false);
+
+    const thinkStart = events.find(e => e.data.content_block?.type === 'thinking');
+    assert.equal(thinkStart!.data.index, 0);
+    const sig = events.find(e => e.data.delta?.type === 'signature_delta');
+    assert.equal(sig!.data.index, thinkStart!.data.index);
+  });
+
+  it('closes thinking before text and emits only the actual text on the next block', async () => {
+    const events = await runTransformer([
+      oa({ reasoning_content: 'think', content: '' }),
+      oa({ content: 'answer' }),
+      finalThenDone('stop'),
+    ]);
+
+    const blockEvents = events.filter(e => e.event.startsWith('content_block_'));
+    assert.deepEqual(blockEvents.map(e => ({
+      event: e.event,
+      index: e.data.index,
+      blockType: e.data.content_block?.type,
+      deltaType: e.data.delta?.type,
+      value: e.data.delta?.thinking ?? e.data.delta?.text,
+    })), [
+      { event: 'content_block_start', index: 0, blockType: 'thinking', deltaType: undefined, value: undefined },
+      { event: 'content_block_delta', index: 0, blockType: undefined, deltaType: 'thinking_delta', value: 'think' },
+      { event: 'content_block_delta', index: 0, blockType: undefined, deltaType: 'signature_delta', value: undefined },
+      { event: 'content_block_stop', index: 0, blockType: undefined, deltaType: undefined, value: undefined },
+      { event: 'content_block_start', index: 1, blockType: 'text', deltaType: undefined, value: undefined },
+      { event: 'content_block_delta', index: 1, blockType: undefined, deltaType: 'text_delta', value: 'answer' },
+      { event: 'content_block_stop', index: 1, blockType: undefined, deltaType: undefined, value: undefined },
+    ]);
+  });
+
+  it('closes thinking before opening a tool block', async () => {
+    const events = await runTransformer([
+      oa({ reasoning_content: 'think', content: '' }),
+      oa({ content: '', tool_calls: [{ index: 0, id: 'call_1', function: { name: 'search', arguments: '{}' } }] }),
+      finalThenDone('tool_calls'),
+    ]);
+
+    const blockEvents = events.filter(e => e.event.startsWith('content_block_'));
+    assert.deepEqual(blockEvents.map(e => [e.event, e.data.index, e.data.content_block?.type ?? e.data.delta?.type]), [
+      ['content_block_start', 0, 'thinking'],
+      ['content_block_delta', 0, 'thinking_delta'],
+      ['content_block_delta', 0, 'signature_delta'],
+      ['content_block_stop', 0, undefined],
+      ['content_block_start', 1, 'tool_use'],
+      ['content_block_delta', 1, 'input_json_delta'],
+      ['content_block_stop', 1, undefined],
+    ]);
+  });
+
   it('emits a thinking block for reasoning_content with a synthetic signature at DONE', async () => {
     const events = await runTransformer([
       oa({ reasoning_content: 'step one ' }),
@@ -234,7 +392,7 @@ describe('createStreamTransformer — reasoning / thinking', () => {
 
     const sig = events.find(e => e.event === 'content_block_delta' && e.data.delta.type === 'signature_delta');
     assert.ok(sig, 'signature_delta emitted for thinking block');
-    assert.equal(sig!.data.delta.signature, SYNTHETIC_THINKING_SIGNATURE);
+    assert.deepEqual(sig!.data.delta, { type: 'signature_delta', signature: SYNTHETIC_THINKING_SIGNATURE });
   });
 
   it('uses an upstream signature when one is streamed', async () => {
@@ -245,7 +403,55 @@ describe('createStreamTransformer — reasoning / thinking', () => {
       finalThenDone('stop'),
     ]);
     const sig = events.find(e => e.event === 'content_block_delta' && e.data.delta.type === 'signature_delta');
-    assert.equal(sig!.data.delta.signature, 'real-sig');
+    assert.deepEqual(sig!.data.delta, { type: 'signature_delta', signature: 'real-sig' });
+  });
+
+  it('preserves upstream signature and ordering when reasoning/signature share a chunk with content', async () => {
+    const events = await runTransformer([
+      oa({ reasoning_content: 'step 1 ' }),
+      oa({ reasoning_content: 'step 2', signature: 'same-chunk-sig', content: 'answer' }),
+      finalThenDone('stop'),
+    ]);
+
+    const blockEvents = events.filter(e => e.event.startsWith('content_block_'));
+    assert.deepEqual(
+      blockEvents.map(e => ({
+        event: e.event,
+        index: e.data.index,
+        blockType: e.data.content_block?.type,
+        delta: e.data.delta,
+      })),
+      [
+        { event: 'content_block_start', index: 0, blockType: 'thinking', delta: undefined },
+        { event: 'content_block_delta', index: 0, blockType: undefined, delta: { type: 'thinking_delta', thinking: 'step 1 ' } },
+        { event: 'content_block_delta', index: 0, blockType: undefined, delta: { type: 'thinking_delta', thinking: 'step 2' } },
+        { event: 'content_block_delta', index: 0, blockType: undefined, delta: { type: 'signature_delta', signature: 'same-chunk-sig' } },
+        { event: 'content_block_stop', index: 0, blockType: undefined, delta: undefined },
+        { event: 'content_block_start', index: 1, blockType: 'text', delta: undefined },
+        { event: 'content_block_delta', index: 1, blockType: undefined, delta: { type: 'text_delta', text: 'answer' } },
+        { event: 'content_block_stop', index: 1, blockType: undefined, delta: undefined },
+      ],
+    );
+  });
+
+  it('flushes unclosed <think> content on [DONE] instead of dropping it', async () => {
+    const events = await runTransformer([
+      oa({ content: '<think>truncated thought' }),
+      finalThenDone('length'),
+    ]);
+
+    const blockEvents = events.filter(e => e.event.startsWith('content_block_'));
+    assert.deepEqual(
+      blockEvents.map(e => [e.event, e.data.index, e.data.content_block?.type ?? e.data.delta?.type, e.data.delta?.thinking]),
+      [
+        ['content_block_start', 0, 'thinking', undefined],
+        ['content_block_delta', 0, 'thinking_delta', 'truncated thought'],
+        ['content_block_delta', 0, 'signature_delta', undefined],
+        ['content_block_stop', 0, undefined, undefined],
+      ],
+    );
+    const md = events.find(e => e.event === 'message_delta');
+    assert.equal(md!.data.delta.stop_reason, 'max_tokens');
   });
 
   it('extracts inline <think> tags into a thinking block', async () => {
@@ -370,6 +576,17 @@ describe('createStreamTransformer — upstream failure', () => {
     await assert.rejects(
       runTransformer(['data: {bad json}\n\n', DONE]),
       /Invalid JSON in upstream SSE data/,
+    );
+  });
+
+  it('errors loudly on mid-stream upstream error frames instead of skipping them', async () => {
+    await assert.rejects(
+      runTransformer([
+        oa({ content: 'partial' }),
+        `data: ${JSON.stringify({ error: { message: 'rate limit exceeded', type: 'rate_limit_error' } })}\n\n`,
+        DONE,
+      ]),
+      /Upstream SSE error: rate limit exceeded/,
     );
   });
 

@@ -21,6 +21,7 @@ export function createStreamTransformer(
     includeThinking = false
 ) {
     let initialized = false;
+    let done = false;
     let buffer = "";
     let hasToolCalls = false;
     // The last `finish_reason` the upstream reported, recorded as it arrives.
@@ -28,19 +29,22 @@ export function createStreamTransformer(
     // be in an earlier network chunk, or the `choices: []` usage chunk that
     // stream_options.include_usage makes upstream emit after the finish chunk.
     let upstreamFinishReason: string | null = null;
-    let hasThinking = false;
     let thinkingStarted = false;
     const messageMutex = requestId || `msg_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
     const toolCalls: {
         [index: number]: {
             id: string,
             name: string,
-            args: string,
+            pendingArgs: string,
             claudeIndex: number,
-            started: boolean
+            started: boolean,
+            closed: boolean
         }
     } = {};
-    let contentBlockIndex = 0;
+    const toolCallOrder: number[] = [];
+    let activeToolCallIndex: number | null = null;
+    let contentBlockIndex = -1;
+    let activeBlock: { type: 'text' | 'thinking' | 'tool', index: number } | null = null;
     const encoder = new TextEncoder();
     const decoder = new TextDecoder();
 
@@ -146,6 +150,140 @@ export function createStreamTransformer(
         controller.enqueue(encoder.encode(`event: ${event}\ndata: ${stringify(data)}\n\n`));
     };
 
+    const closeActiveBlock = (controller: TransformStreamDefaultController) => {
+        if (!activeBlock) return;
+
+        if (activeBlock.type === 'thinking') {
+            sendEvent(controller, 'content_block_delta', {
+                type: 'content_block_delta',
+                index: activeBlock.index,
+                delta: {
+                    type: 'signature_delta',
+                    signature: accumulatedSignature || SYNTHETIC_THINKING_SIGNATURE
+                }
+            });
+        }
+
+        sendEvent(controller, 'content_block_stop', {
+            type: 'content_block_stop',
+            index: activeBlock.index
+        });
+
+        if (activeBlock.type === 'thinking') {
+            thinkingStarted = false;
+            thinkingBlockIndex = -1;
+            accumulatedSignature = '';
+        }
+        if (activeBlock.type === 'tool' && activeToolCallIndex !== null) {
+            const tc = toolCalls[activeToolCallIndex];
+            if (tc) tc.closed = true;
+            activeToolCallIndex = null;
+        }
+        activeBlock = null;
+    };
+
+    const flushPendingToolCalls = (controller: TransformStreamDefaultController) => {
+        for (const index of toolCallOrder) {
+            const tc = toolCalls[index];
+            if (!tc || tc.started || !tc.id || !tc.name) continue;
+            closeActiveBlock(controller);
+            contentBlockIndex++;
+            tc.claudeIndex = contentBlockIndex;
+            tc.started = true;
+            activeBlock = { type: 'tool', index: contentBlockIndex };
+            activeToolCallIndex = index;
+
+            sendEvent(controller, 'content_block_start', {
+                type: 'content_block_start',
+                index: contentBlockIndex,
+                content_block: {
+                    type: 'tool_use',
+                    id: tc.id,
+                    name: tc.name,
+                    input: {}
+                }
+            });
+
+            if (tc.pendingArgs) {
+                sendEvent(controller, 'content_block_delta', {
+                    type: 'content_block_delta',
+                    index: contentBlockIndex,
+                    delta: { type: 'input_json_delta', partial_json: tc.pendingArgs }
+                });
+                tc.pendingArgs = '';
+            }
+
+            closeActiveBlock(controller);
+        }
+    };
+
+    const openTextBlock = (controller: TransformStreamDefaultController): number => {
+        if (activeBlock?.type === 'text') return activeBlock.index;
+        closeActiveBlock(controller);
+        flushPendingToolCalls(controller);
+        const index = ++contentBlockIndex;
+        activeBlock = { type: 'text', index };
+        sendEvent(controller, 'content_block_start', {
+            type: 'content_block_start',
+            index,
+            content_block: { type: 'text', text: '' }
+        });
+        return index;
+    };
+
+    const openThinkingBlock = (controller: TransformStreamDefaultController): number => {
+        if (activeBlock?.type === 'thinking') return activeBlock.index;
+        closeActiveBlock(controller);
+        flushPendingToolCalls(controller);
+        thinkingStarted = true;
+        thinkingBlockIndex = ++contentBlockIndex;
+        activeBlock = { type: 'thinking', index: thinkingBlockIndex };
+        sendEvent(controller, 'content_block_start', {
+            type: 'content_block_start',
+            index: thinkingBlockIndex,
+            content_block: { type: 'thinking', thinking: '' }
+        });
+        return thinkingBlockIndex;
+    };
+
+    const flushPendingThinkingContent = (controller: TransformStreamDefaultController) => {
+        if (!accumulatedThinkingContent) return;
+        const remaining = accumulatedThinkingContent;
+        accumulatedThinkingContent = '';
+
+        const openTagMatch = /<(?:thinking|think)>/.exec(remaining);
+        if (openTagMatch) {
+            const textBefore = remaining.substring(0, openTagMatch.index);
+            if (textBefore.trim()) {
+                countOutputTokens(textBefore);
+                const index = openTextBlock(controller);
+                sendEvent(controller, 'content_block_delta', {
+                    type: 'content_block_delta',
+                    index,
+                    delta: { type: 'text_delta', text: textBefore }
+                });
+            }
+            const thinkingAfter = remaining.substring(openTagMatch.index + openTagMatch[0].length);
+            if (thinkingAfter) {
+                if (!thinkingStarted) openThinkingBlock(controller);
+                countThinkingTokens(thinkingAfter);
+                sendEvent(controller, 'content_block_delta', {
+                    type: 'content_block_delta',
+                    index: thinkingBlockIndex,
+                    delta: { type: 'thinking_delta', thinking: thinkingAfter }
+                });
+            }
+        } else {
+            countOutputTokens(remaining);
+            const index = openTextBlock(controller);
+            sendEvent(controller, 'content_block_delta', {
+                type: 'content_block_delta',
+                index,
+                delta: { type: 'text_delta', text: remaining }
+            });
+        }
+    };
+
     // Process thinking extraction from text content
     const processThinkingExtraction = (textContent: string, controller: TransformStreamDefaultController) => {
         // Add to buffer for processing
@@ -163,9 +301,10 @@ export function createStreamTransformer(
                 const textBefore = accumulatedThinkingContent.substring(lastIndex, match.index);
                 if (textBefore.trim()) {
                     countOutputTokens(textBefore);
+                    const index = openTextBlock(controller);
                     sendEvent(controller, 'content_block_delta', {
                         type: 'content_block_delta',
-                        index: 0,
+                        index,
                         delta: { type: 'text_delta', text: textBefore }
                     });
                 }
@@ -175,16 +314,7 @@ export function createStreamTransformer(
             const thinkingContent = match[1];
 
             // Start thinking block if not already started
-            if (!thinkingStarted) {
-                thinkingStarted = true;
-                thinkingBlockIndex = contentBlockIndex + 1;
-                contentBlockIndex = thinkingBlockIndex;
-                sendEvent(controller, 'content_block_start', {
-                    type: 'content_block_start',
-                    index: thinkingBlockIndex,
-                    content_block: { type: 'thinking', thinking: '' }
-                });
-            }
+            if (!thinkingStarted) openThinkingBlock(controller);
 
             // Send thinking delta
             countThinkingTokens(thinkingContent);
@@ -196,7 +326,6 @@ export function createStreamTransformer(
 
             lastIndex = thinkingRegex.lastIndex;
             hasCompleteThinkingBlock = true;
-            hasThinking = true;
         }
 
         // If we found complete thinking blocks, remove processed content
@@ -207,13 +336,212 @@ export function createStreamTransformer(
         // If we have remaining text after thinking blocks, send it
         if (accumulatedThinkingContent && !accumulatedThinkingContent.includes('<thinking>') && !accumulatedThinkingContent.includes('<think>')) {
             countOutputTokens(accumulatedThinkingContent);
+            const index = openTextBlock(controller);
             sendEvent(controller, 'content_block_delta', {
                 type: 'content_block_delta',
-                index: 0,
+                index,
                 delta: { type: 'text_delta', text: accumulatedThinkingContent }
             });
             accumulatedThinkingContent = '';
         }
+    };
+
+    const processLine = (line: string, controller: TransformStreamDefaultController): boolean => {
+        const trimmedLine = line.replace(/\r$/, '');
+        if (!trimmedLine.startsWith('data:')) return false;
+        const data = trimmedLine.startsWith('data: ') ? trimmedLine.substring(6) : trimmedLine.substring(5);
+
+        if (data.trim() === '[DONE]') {
+            flushPendingThinkingContent(controller);
+            closeActiveBlock(controller);
+            flushPendingToolCalls(controller);
+
+            // Determine final stop reason from the reason recorded as the
+            // chunks streamed by, not from the frame before [DONE].
+            let finalStopReason = "end_turn";
+            if (upstreamFinishReason === 'tool_calls' || upstreamFinishReason === 'tool_use') finalStopReason = 'tool_use';
+            else if (upstreamFinishReason === 'length') finalStopReason = 'max_tokens';
+            // Completions' spelling of a policy block, in the Claude dialect's
+            // member for it (`messages-create.md:4521`).
+            else if (upstreamFinishReason === 'content_filter') finalStopReason = 'refusal';
+            else if ((!upstreamFinishReason || upstreamFinishReason === 'stop') && hasToolCalls) finalStopReason = 'tool_use';
+
+            // Send message_delta with final token counts
+            sendEvent(controller, 'message_delta', {
+                type: 'message_delta',
+                delta: { stop_reason: finalStopReason, stop_sequence: null },
+                usage: buildFinalUsage()
+            });
+
+            // Send message_stop
+            sendEvent(controller, 'message_stop', {
+                type: 'message_stop'
+            });
+
+            done = true;
+            controller.terminate();
+            return true;
+        }
+
+        let openaiChunk: any;
+        try {
+            openaiChunk = JSON.parse(data);
+        } catch (e) {
+            throw new Error(`Invalid JSON in upstream SSE data (request ${requestId || 'unknown'})`);
+        }
+
+        if (openaiChunk && typeof openaiChunk === 'object' && openaiChunk.error) {
+            const errMsg = typeof openaiChunk.error === 'string'
+                ? openaiChunk.error
+                : (openaiChunk.error.message || stringify(openaiChunk.error));
+            throw new Error(`Upstream SSE error: ${errMsg} (request ${requestId || 'unknown'})`);
+        }
+
+        // With stream_options.include_usage, the usage arrives in a
+        // final chunk that has an empty choices array — capture it
+        // before skipping such chunks.
+        captureUpstreamUsage(openaiChunk.usage);
+        // Record the terminal reason here, before the empty-choices
+        // skip below: the usage chunk that follows the finish chunk
+        // has `choices: []`, so a later reconstruction would miss it.
+        const chunkFinishReason = openaiChunk.choices?.[0]?.finish_reason;
+        if (typeof chunkFinishReason === 'string') upstreamFinishReason = chunkFinishReason;
+        if (!openaiChunk.choices || !Array.isArray(openaiChunk.choices) || openaiChunk.choices.length === 0) {
+            return false;
+        }
+        const delta = openaiChunk.choices[0]?.delta;
+        if (!delta) return false;
+
+        // Handle thinking/reasoning content & signature before text/tool deltas.
+        // `delta.reasoning_content` is always forwarded as a thinking block —
+        // upstream thinking models (e.g. DeepSeek) may produce it even when the
+        // client did not explicitly request thinking, and the round-trip requires
+        // it to be present in the assistant history on the next turn.
+        // Processing reasoning and signature first ensures a chunk carrying both
+        // reasoning/signature and content emits thinking and keeps its signature
+        // before closing the thinking block to open text.
+        {
+            const reasoningContent = delta.reasoning_content || delta.reasoning;
+            if (reasoningContent && typeof reasoningContent === 'string') {
+                if (!thinkingStarted) openThinkingBlock(controller);
+
+                countThinkingTokens(reasoningContent);
+                sendEvent(controller, 'content_block_delta', {
+                    type: 'content_block_delta',
+                    index: thinkingBlockIndex,
+                    delta: { type: 'thinking_delta', thinking: reasoningContent }
+                });
+            }
+
+            // Handle signature delta for thinking verification
+            const signatureContent = delta.signature;
+            if (signatureContent && typeof signatureContent === 'string') {
+                accumulatedSignature += signatureContent;
+            }
+
+            // Also check for signature in the chunk metadata (similar to non-streaming)
+            const reasoningItemId = openaiChunk.reasoning_item_id;
+            const responseSignature = openaiChunk.signature;
+
+            if (reasoningItemId && !accumulatedSignature) {
+                accumulatedSignature = reasoningItemId;
+            } else if (responseSignature && !accumulatedSignature) {
+                accumulatedSignature = responseSignature;
+            }
+        }
+
+        // Handle text content delta
+        if (delta.content) {
+            const textContent = delta.content;
+
+            // Check if this chunk contains thinking markers
+            if (textContent.includes('<thinking>') || textContent.includes('</thinking>') || textContent.includes('<think>') || textContent.includes('</think>') || accumulatedThinkingContent) {
+                processThinkingExtraction(textContent, controller);
+            } else {
+                countOutputTokens(textContent);
+                const index = openTextBlock(controller);
+                sendEvent(controller, 'content_block_delta', {
+                    type: 'content_block_delta',
+                    index,
+                    delta: { type: 'text_delta', text: textContent }
+                });
+            }
+        }
+
+        // Handle tool call deltas
+        if (delta.tool_calls) {
+            hasToolCalls = true;
+            for (const tc_delta of delta.tool_calls) {
+                const index = tc_delta.index ?? 0;
+                if (!toolCalls[index]) {
+                    toolCalls[index] = {
+                        id: '',
+                        name: '',
+                        pendingArgs: '',
+                        claudeIndex: 0,
+                        started: false,
+                        closed: false
+                    };
+                    toolCallOrder.push(index);
+                }
+                const tc = toolCalls[index];
+
+                if (tc.closed) {
+                    throw new Error(`Upstream emitted tool_call delta for already-closed tool index ${index} (request ${requestId || 'unknown'})`);
+                }
+
+                if (tc_delta.id) tc.id = tc_delta.id;
+                if (tc_delta.function?.name) tc.name = tc_delta.function.name;
+                if (tc_delta.function?.arguments) {
+                    countToolCallTokens(tc_delta.function.arguments);
+                    if (tc.started) {
+                        sendEvent(controller, 'content_block_delta', {
+                            type: 'content_block_delta',
+                            index: tc.claudeIndex,
+                            delta: { type: 'input_json_delta', partial_json: tc_delta.function.arguments }
+                        });
+                    } else {
+                        tc.pendingArgs += tc_delta.function.arguments;
+                    }
+                }
+
+                // Start the active tool_use block when id and name are known and no
+                // other tool block is currently open. Additional parallel tool calls
+                // buffer their arguments until the active tool block closes, so
+                // interleaved deltas never hit an already-stopped block.
+                if (tc.id && tc.name && !tc.started && activeToolCallIndex === null) {
+                    flushPendingThinkingContent(controller);
+                    closeActiveBlock(controller);
+                    contentBlockIndex++;
+                    tc.claudeIndex = contentBlockIndex;
+                    tc.started = true;
+                    activeBlock = { type: 'tool', index: contentBlockIndex };
+                    activeToolCallIndex = index;
+
+                    sendEvent(controller, 'content_block_start', {
+                        type: 'content_block_start',
+                        index: contentBlockIndex,
+                        content_block: {
+                            type: 'tool_use',
+                            id: tc.id,
+                            name: tc.name,
+                            input: {}
+                        }
+                    });
+
+                    if (tc.pendingArgs) {
+                        sendEvent(controller, 'content_block_delta', {
+                            type: 'content_block_delta',
+                            index: tc.claudeIndex,
+                            delta: { type: 'input_json_delta', partial_json: tc.pendingArgs }
+                        });
+                        tc.pendingArgs = '';
+                    }
+                }
+            }
+        }
+
+        return false;
     };
 
     return {
@@ -234,14 +562,9 @@ export function createStreamTransformer(
                         model,
                         content: [],
                         stop_reason: null,
+                        stop_sequence: null,
                         usage: { input_tokens: inputTokens, output_tokens: outputTokens }
                     }
-                });
-                // Send content_block_start for first text block
-                sendEvent(controller, 'content_block_start', {
-                    type: 'content_block_start',
-                    index: 0,
-                    content_block: { type: 'text', text: '' }
                 });
                 initialized = true;
             }
@@ -251,225 +574,23 @@ export function createStreamTransformer(
             buffer = lines.pop() || "";
 
             for (const line of lines) {
-                if (!line.startsWith("data: ")) continue;
-                const data = line.substring(6);
-
-                if (data.trim() === "[DONE]") {
-                    // Send content_block_stop for all active blocks
-                    sendEvent(controller, 'content_block_stop', {
-                        type: 'content_block_stop',
-                        index: 0
-                    });
-
-                    // Send signature_delta before content_block_stop for thinking block.
-                    // Fall back to a synthetic signature when the upstream provided none,
-                    // so signature-less thinking blocks still satisfy Anthropic's spec.
-                    if (thinkingStarted && thinkingBlockIndex !== -1) {
-                        sendEvent(controller, 'content_block_delta', {
-                            type: 'content_block_delta',
-                            index: thinkingBlockIndex,
-                            delta: {
-                                type: 'signature_delta',
-                                signature: accumulatedSignature || SYNTHETIC_THINKING_SIGNATURE,
-                                index: thinkingBlockIndex
-                            }
-                        });
-                    }
-
-                    // Send content_block_stop for thinking block if active
-                    if (thinkingStarted && thinkingBlockIndex !== -1) {
-                        sendEvent(controller, 'content_block_stop', {
-                            type: 'content_block_stop',
-                            index: thinkingBlockIndex
-                        });
-                    }
-
-                    Object.values(toolCalls).forEach(tc => {
-                        if (tc.started) {
-                            sendEvent(controller, 'content_block_stop', {
-                                type: 'content_block_stop',
-                                index: tc.claudeIndex
-                            });
-                        }
-                    });
-
-                    // Determine final stop reason from the reason recorded as the
-                    // chunks streamed by, not from the frame before [DONE].
-                    let finalStopReason = "end_turn";
-                    if (upstreamFinishReason === 'tool_calls' || upstreamFinishReason === 'tool_use') finalStopReason = 'tool_use';
-                    else if (upstreamFinishReason === 'length') finalStopReason = 'max_tokens';
-                    // Completions' spelling of a policy block, in the Claude dialect's
-                    // member for it (`messages-create.md:4521`).
-                    else if (upstreamFinishReason === 'content_filter') finalStopReason = 'refusal';
-                    else if ((!upstreamFinishReason || upstreamFinishReason === 'stop') && hasToolCalls) finalStopReason = 'tool_use';
-
-                    // Send message_delta with final token counts
-                    sendEvent(controller, 'message_delta', {
-                        type: 'message_delta',
-                        delta: { stop_reason: finalStopReason, stop_sequence: null },
-                        usage: buildFinalUsage()
-                    });
-
-                    // Send message_stop
-                    sendEvent(controller, 'message_stop', {
-                        type: 'message_stop'
-                    });
-
-                    controller.terminate();
-                    return;
-                }
-
-                try {
-                    const openaiChunk = JSON.parse(data);
-                    // With stream_options.include_usage, the usage arrives in a
-                    // final chunk that has an empty choices array — capture it
-                    // before skipping such chunks.
-                    captureUpstreamUsage(openaiChunk.usage);
-                    // Record the terminal reason here, before the empty-choices
-                    // skip below: the usage chunk that follows the finish chunk
-                    // has `choices: []`, so a later reconstruction would miss it.
-                    const chunkFinishReason = openaiChunk.choices?.[0]?.finish_reason;
-                    if (typeof chunkFinishReason === 'string') upstreamFinishReason = chunkFinishReason;
-                    if (!openaiChunk.choices || !Array.isArray(openaiChunk.choices) || openaiChunk.choices.length === 0) {
-                        continue;
-                    }
-                    const delta = openaiChunk.choices[0]?.delta;
-                    if (!delta) continue;
-
-                    // Handle text content delta
-                    if (delta.content) {
-                        const textContent = delta.content;
-
-                        // Check if this chunk contains thinking markers
-                        if (textContent.includes('<thinking>') || textContent.includes('</thinking>') || textContent.includes('<think>') || textContent.includes('</think>') || accumulatedThinkingContent) {
-                            // Process thinking extraction with state management
-                            processThinkingExtraction(textContent, controller);
-                        } else {
-                            // No thinking markers found, send as regular text
-                            countOutputTokens(textContent);
-                            sendEvent(controller, 'content_block_delta', {
-                                type: 'content_block_delta',
-                                index: 0,
-                                delta: { type: 'text_delta', text: textContent }
-                            });
-                        }
-                    }
-
-                    // Handle thinking/reasoning content (OpenAI-compatible thinking mode).
-                    // `delta.reasoning_content` is always forwarded as a thinking block —
-                    // upstream thinking models (e.g. DeepSeek) may produce it even when the
-                    // client did not explicitly request thinking, and the round-trip requires
-                    // it to be present in the assistant history on the next turn.
-                    // The `includeThinking` flag gates only the legacy <think> tag path;
-                    // the dedicated reasoning_content field is unconditional.
-                    {
-                        // Handle reasoning_content (common in thinking-enabled models)
-                        const reasoningContent = delta.reasoning_content || delta.reasoning;
-                        if (reasoningContent && typeof reasoningContent === 'string') {
-                            // Add reasoning content to accumulated thinking content
-                            accumulatedThinkingContent += reasoningContent;
-                            hasThinking = true;
-
-                            // Start thinking block if not already started
-                            if (!thinkingStarted) {
-                                thinkingStarted = true;
-                                thinkingBlockIndex = contentBlockIndex + 1;
-                                contentBlockIndex = thinkingBlockIndex;
-                                sendEvent(controller, 'content_block_start', {
-                                    type: 'content_block_start',
-                                    index: thinkingBlockIndex,
-                                    content_block: { type: 'thinking', thinking: '' }
-                                });
-                            }
-
-                            // Send thinking delta
-                            countThinkingTokens(reasoningContent);
-                            sendEvent(controller, 'content_block_delta', {
-                                type: 'content_block_delta',
-                                index: thinkingBlockIndex,
-                                delta: { type: 'thinking_delta', thinking: reasoningContent }
-                            });
-                        }
-
-                        // Handle signature delta for thinking verification
-                        const signatureContent = delta.signature;
-                        if (signatureContent && typeof signatureContent === 'string') {
-                            // Accumulate signature for thinking block
-                            accumulatedSignature += signatureContent;
-                        }
-
-                        // Also check for signature in the chunk metadata (similar to non-streaming)
-                        const reasoningItemId = openaiChunk.reasoning_item_id;
-                        const responseSignature = openaiChunk.signature;
-
-                        if (reasoningItemId && !accumulatedSignature) {
-                            accumulatedSignature = reasoningItemId;
-                        } else if (responseSignature && !accumulatedSignature) {
-                            accumulatedSignature = responseSignature;
-                        }
-                    }
-
-                    // Handle tool call deltas
-                    if (delta.tool_calls) {
-                        hasToolCalls = true;
-                        for (const tc_delta of delta.tool_calls) {
-                            const index = tc_delta.index;
-                            if (!toolCalls[index]) {
-                                toolCalls[index] = {
-                                    id: '',
-                                    name: '',
-                                    args: '',
-                                    claudeIndex: 0,
-                                    started: false
-                                };
-                            }
-
-                            if (tc_delta.id) toolCalls[index].id = tc_delta.id;
-                            if (tc_delta.function?.name) toolCalls[index].name = tc_delta.function.name;
-                            if (tc_delta.function?.arguments) {
-                                countToolCallTokens(tc_delta.function.arguments);
-                                toolCalls[index].args += tc_delta.function.arguments;
-                            }
-
-                            // Start new tool_use block when we have both id and name
-                            if (toolCalls[index].id && toolCalls[index].name && !toolCalls[index].started) {
-                                contentBlockIndex++;
-                                toolCalls[index].claudeIndex = contentBlockIndex;
-                                toolCalls[index].started = true;
-
-                                sendEvent(controller, 'content_block_start', {
-                                    type: 'content_block_start',
-                                    index: contentBlockIndex,
-                                    content_block: {
-                                        type: 'tool_use',
-                                        id: toolCalls[index].id,
-                                        name: toolCalls[index].name,
-                                        input: {}
-                                    }
-                                });
-                            }
-
-                            // Send input_json_delta for tool arguments
-                            if (toolCalls[index].started && tc_delta.function?.arguments) {
-                                sendEvent(controller, 'content_block_delta', {
-                                    type: 'content_block_delta',
-                                    index: toolCalls[index].claudeIndex,
-                                    delta: { type: 'input_json_delta', partial_json: tc_delta.function.arguments }
-                                });
-                            }
-                        }
-                    }
-                } catch (e) {
-                    throw new Error(`Invalid JSON in upstream SSE data (request ${requestId || 'unknown'})`);
-                }
+                if (processLine(line, controller)) return;
             }
         },
 
-        flush() {
-            // A normal OpenAI stream terminates through the [DONE] branch above,
-            // which calls controller.terminate(). Reaching flush without it is an
-            // unexpected EOF, not a successful response to finalize.
-            throw new Error(`Upstream SSE stream ended before [DONE] (request ${requestId || 'unknown'})`);
+        flush(controller: TransformStreamDefaultController) {
+            buffer += decoder.decode();
+            if (!done && buffer.trim()) {
+                for (const line of buffer.split("\n")) {
+                    if (processLine(line, controller)) return;
+                }
+            }
+            if (!done) {
+                // A normal OpenAI stream terminates through the [DONE] branch above,
+                // which calls controller.terminate(). Reaching flush without it is an
+                // unexpected EOF, not a successful response to finalize.
+                throw new Error(`Upstream SSE stream ended before [DONE] (request ${requestId || 'unknown'})`);
+            }
         }
     };
 }
