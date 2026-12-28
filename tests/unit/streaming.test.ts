@@ -310,6 +310,26 @@ describe('createStreamTransformer — tool calls', () => {
       ],
     );
   });
+
+  it('does not force stop_reason=tool_use when delta.tool_calls is empty or never opens a tool block', async () => {
+    const events = await runTransformer([
+      oa({ content: 'plain answer', tool_calls: [] }),
+      finalThenDone('stop'),
+    ]);
+    assert.equal(events.some(e => e.data.content_block?.type === 'tool_use'), false);
+    const md = events.find(e => e.event === 'message_delta');
+    assert.equal(md!.data.delta.stop_reason, 'end_turn');
+  });
+
+  it('reports streamed delta.refusal as stop_reason=refusal without emitting answer text', async () => {
+    const events = await runTransformer([
+      oa({ content: null, refusal: 'I cannot help with that.' }),
+      finalThenDone('stop'),
+    ]);
+    assert.equal(events.some(e => e.event === 'content_block_start'), false);
+    const md = events.find(e => e.event === 'message_delta');
+    assert.equal(md!.data.delta.stop_reason, 'refusal');
+  });
 });
 
 describe('createStreamTransformer — reasoning / thinking', () => {
@@ -473,6 +493,27 @@ describe('createStreamTransformer — reasoning / thinking', () => {
       .join('');
     assert.equal(textDeltas, 'visible');
   });
+
+  it('extracts <think> when the opening tag is split across chunks without dropping literal <', async () => {
+    const events = await runTransformer([
+      oa({ content: 'a <' }),
+      oa({ content: ' b <thi' }),
+      oa({ content: 'nk>secret</think>done' }),
+      finalThenDone('stop'),
+    ]);
+
+    const thinkDeltas = events
+      .filter(e => e.event === 'content_block_delta' && e.data.delta.type === 'thinking_delta')
+      .map(e => e.data.delta.thinking)
+      .join('');
+    assert.equal(thinkDeltas, 'secret');
+
+    const textDeltas = events
+      .filter(e => e.event === 'content_block_delta' && e.data.delta.type === 'text_delta')
+      .map(e => e.data.delta.text)
+      .join('');
+    assert.equal(textDeltas, 'a < b done');
+  });
 });
 
 describe('createStreamTransformer — usage', () => {
@@ -484,14 +525,33 @@ describe('createStreamTransformer — usage', () => {
     assert.equal(md!.data.usage.output_tokens, 20);
   });
 
-  it('surfaces cache-read tokens from prompt_tokens_details.cached_tokens', async () => {
+  it('surfaces cache-read tokens from prompt_tokens_details.cached_tokens without double-counting input_tokens', async () => {
     const usageChunk = `data: ${JSON.stringify({
       choices: [],
       usage: { prompt_tokens: 50, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 30 } },
     })}\n\n`;
     const events = await runTransformer([oa({ content: 'x' }), usageChunk, finalThenDone('stop')]);
     const md = events.find(e => e.event === 'message_delta');
+    assert.equal(md!.data.usage.input_tokens, 20);
     assert.equal(md!.data.usage.cache_read_input_tokens, 30);
+    assert.equal(md!.data.usage.input_tokens + md!.data.usage.cache_read_input_tokens, 50);
+  });
+
+  it('captures prompt_tokens_details.cache_write_tokens into cache_creation_input_tokens and subtracts cached+written from input_tokens', async () => {
+    const usageChunk = `data: ${JSON.stringify({
+      choices: [],
+      usage: {
+        prompt_tokens: 100,
+        completion_tokens: 10,
+        prompt_tokens_details: { cached_tokens: 40, cache_write_tokens: 25 },
+      },
+    })}\n\n`;
+    const events = await runTransformer([oa({ content: 'x' }), usageChunk, finalThenDone('stop')]);
+    const md = events.find(e => e.event === 'message_delta');
+    assert.equal(md!.data.usage.input_tokens, 35);
+    assert.equal(md!.data.usage.cache_read_input_tokens, 40);
+    assert.equal(md!.data.usage.cache_creation_input_tokens, 25);
+    assert.equal(md!.data.usage.output_tokens, 10);
   });
 });
 

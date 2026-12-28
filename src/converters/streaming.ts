@@ -6,6 +6,22 @@ import { countTokensWithTiktoken, getTiktokenTokenizer } from '../utils/token-co
 import { TokenCountingConfig, SYNTHETIC_THINKING_SIGNATURE } from './openai-to-claude.js';
 import { stringify } from '../utils/stringify.js';
 
+const THINK_OPEN_TAGS = ['<thinking>', '<think>'];
+
+/** Length of the longest suffix of `text` that is a strict prefix of `<think>` or `<thinking>`. */
+function partialOpenThinkTagLength(text: string): number {
+    const lastLt = text.lastIndexOf('<');
+    if (lastLt === -1 || text.length - lastLt >= '<thinking>'.length) return 0;
+    const maxLen = Math.min(text.length, '<thinking>'.length - 1);
+    for (let len = maxLen; len >= 1; len--) {
+        const suffix = text.slice(text.length - len);
+        if (THINK_OPEN_TAGS.some(tag => tag.startsWith(suffix))) {
+            return len;
+        }
+    }
+    return 0;
+}
+
 /**
  * `inputTokens` is the request's input-token estimate, resolved by the caller
  * before the response stream exists (§5.3). This transformer lives as long as
@@ -24,6 +40,7 @@ export function createStreamTransformer(
     let done = false;
     let buffer = "";
     let hasToolCalls = false;
+    let hasRefusal = false;
     // The last `finish_reason` the upstream reported, recorded as it arrives.
     // It cannot be recovered from the frame that precedes [DONE]: that frame may
     // be in an earlier network chunk, or the `choices: []` usage chunk that
@@ -75,6 +92,7 @@ export function createStreamTransformer(
         }
         // OpenAI-style cached tokens
         const detailsCached = usage.prompt_tokens_details?.cached_tokens;
+        const detailsCacheWrite = usage.prompt_tokens_details?.cache_write_tokens ?? usage.cache_write_tokens;
         // DeepSeek-style cache hit/miss tokens
         const cacheHit = usage.prompt_cache_hit_tokens;
         const cacheMiss = usage.prompt_cache_miss_tokens;
@@ -83,7 +101,9 @@ export function createStreamTransformer(
         } else if (typeof cacheHit === 'number' && cacheHit > 0) {
             upstreamCachedTokens = cacheHit;
         }
-        if (typeof cacheMiss === 'number' && cacheMiss > 0) {
+        if (typeof detailsCacheWrite === 'number' && detailsCacheWrite > 0) {
+            upstreamCacheWrittenTokens = detailsCacheWrite;
+        } else if (typeof cacheMiss === 'number' && cacheMiss > 0) {
             upstreamCacheWrittenTokens = cacheMiss;
         }
     };
@@ -132,9 +152,15 @@ export function createStreamTransformer(
 
     // Build the final usage object, preferring upstream-reported counts over
     // local tiktoken estimates, and including cache fields when available.
+    // Per Anthropic Messages (`messages-create.md:4561`), total input tokens is
+    // `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`,
+    // whereas OpenAI's `prompt_tokens` already includes cached and cache-written tokens.
     const buildFinalUsage = () => {
+        const uncachedPromptTokens = upstreamPromptTokens > 0
+            ? Math.max(0, upstreamPromptTokens - upstreamCachedTokens - upstreamCacheWrittenTokens)
+            : inputTokens;
         const usage: Record<string, number> = {
-            input_tokens: upstreamPromptTokens > 0 ? upstreamPromptTokens : inputTokens,
+            input_tokens: uncachedPromptTokens,
             output_tokens: upstreamCompletionTokens > 0 ? upstreamCompletionTokens : outputTokens,
         };
         if (upstreamCachedTokens > 0) {
@@ -190,6 +216,7 @@ export function createStreamTransformer(
             contentBlockIndex++;
             tc.claudeIndex = contentBlockIndex;
             tc.started = true;
+            hasToolCalls = true;
             activeBlock = { type: 'tool', index: contentBlockIndex };
             activeToolCallIndex = index;
 
@@ -333,16 +360,25 @@ export function createStreamTransformer(
             accumulatedThinkingContent = accumulatedThinkingContent.substring(lastIndex);
         }
 
-        // If we have remaining text after thinking blocks, send it
+        // If we have remaining text after thinking blocks, send everything except
+        // any trailing prefix that could still complete an opening <think>/<thinking> tag.
         if (accumulatedThinkingContent && !accumulatedThinkingContent.includes('<thinking>') && !accumulatedThinkingContent.includes('<think>')) {
-            countOutputTokens(accumulatedThinkingContent);
-            const index = openTextBlock(controller);
-            sendEvent(controller, 'content_block_delta', {
-                type: 'content_block_delta',
-                index,
-                delta: { type: 'text_delta', text: accumulatedThinkingContent }
-            });
-            accumulatedThinkingContent = '';
+            const holdLen = partialOpenThinkTagLength(accumulatedThinkingContent);
+            const emitText = holdLen > 0
+                ? accumulatedThinkingContent.slice(0, accumulatedThinkingContent.length - holdLen)
+                : accumulatedThinkingContent;
+            if (emitText) {
+                countOutputTokens(emitText);
+                const index = openTextBlock(controller);
+                sendEvent(controller, 'content_block_delta', {
+                    type: 'content_block_delta',
+                    index,
+                    delta: { type: 'text_delta', text: emitText }
+                });
+            }
+            accumulatedThinkingContent = holdLen > 0
+                ? accumulatedThinkingContent.slice(accumulatedThinkingContent.length - holdLen)
+                : '';
         }
     };
 
@@ -362,8 +398,9 @@ export function createStreamTransformer(
             if (upstreamFinishReason === 'tool_calls' || upstreamFinishReason === 'tool_use') finalStopReason = 'tool_use';
             else if (upstreamFinishReason === 'length') finalStopReason = 'max_tokens';
             // Completions' spelling of a policy block, in the Claude dialect's
-            // member for it (`messages-create.md:4521`).
-            else if (upstreamFinishReason === 'content_filter') finalStopReason = 'refusal';
+            // member for it (`messages-create.md:4521`). A streamed `delta.refusal`
+            // is also reported via `stop_reason: "refusal"` rather than as answer text.
+            else if (upstreamFinishReason === 'content_filter' || hasRefusal) finalStopReason = 'refusal';
             else if ((!upstreamFinishReason || upstreamFinishReason === 'stop') && hasToolCalls) finalStopReason = 'tool_use';
 
             // Send message_delta with final token counts
@@ -450,12 +487,26 @@ export function createStreamTransformer(
             }
         }
 
+        // Handle structured-output refusal deltas: Anthropic Messages has no refusal
+        // content block, so record it to report `stop_reason: "refusal"` instead of
+        // presenting refusal text as a normal answer (`responses-to-claude.ts:94`).
+        if (typeof delta.refusal === 'string' && delta.refusal !== '') {
+            hasRefusal = true;
+        }
+
         // Handle text content delta
         if (delta.content) {
             const textContent = delta.content;
 
-            // Check if this chunk contains thinking markers
-            if (textContent.includes('<thinking>') || textContent.includes('</thinking>') || textContent.includes('<think>') || textContent.includes('</think>') || accumulatedThinkingContent) {
+            // Check if this chunk contains thinking markers or ends with a split opening tag
+            if (
+                textContent.includes('<thinking>') ||
+                textContent.includes('</thinking>') ||
+                textContent.includes('<think>') ||
+                textContent.includes('</think>') ||
+                accumulatedThinkingContent ||
+                partialOpenThinkTagLength(textContent) > 0
+            ) {
                 processThinkingExtraction(textContent, controller);
             } else {
                 countOutputTokens(textContent);
@@ -469,8 +520,7 @@ export function createStreamTransformer(
         }
 
         // Handle tool call deltas
-        if (delta.tool_calls) {
-            hasToolCalls = true;
+        if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
             for (const tc_delta of delta.tool_calls) {
                 const index = tc_delta.index ?? 0;
                 if (!toolCalls[index]) {
@@ -515,6 +565,7 @@ export function createStreamTransformer(
                     contentBlockIndex++;
                     tc.claudeIndex = contentBlockIndex;
                     tc.started = true;
+                    hasToolCalls = true;
                     activeBlock = { type: 'tool', index: contentBlockIndex };
                     activeToolCallIndex = index;
 
