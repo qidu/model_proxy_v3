@@ -44,7 +44,14 @@ import { piMessagesApi } from '@earendil-works/pi-ai/api/pi-messages.lazy';
 import type { Env } from './types/shared.js';
 import type { ProxyConfig } from './utils/config-loader.js';
 import { getConfiguredModelIds, getModelRouteConfig } from './utils/config-loader.js';
-import { PROXY_PROVIDER_ID, buildProxyPiModel, proxyBaseUrlForApi, type ProxyApiType } from './utils/pi-model-catalog.js';
+import {
+  AGENT_ENDPOINT_CHOICES,
+  PROXY_PROVIDER_ID,
+  buildProxyPiModel,
+  proxyBaseUrlForApi,
+  type AgentEndpointApi,
+  type ProxyApiType,
+} from './utils/pi-model-catalog.js';
 import {
   createPiSessionEngine,
   type AgentEngineKind,
@@ -59,6 +66,7 @@ export interface AgentSessionSource {
   model?: string;
   prompt?: string;
   engine?: AgentEngineKind;
+  endpoint?: AgentEndpointApi;
 }
 
 // Dark gray (ANSI 90) wrapper for this session's own status/notice output
@@ -1690,6 +1698,10 @@ async function runAgentSession(source: AgentSessionSource, probeAbort: AbortCont
     throw new Error(`Unknown agent engine "${requestedEngine}". Expected pi or freehand.`);
   }
   const engineKind: AgentEngineKind = requestedEngine;
+  if (source.endpoint !== undefined && engineKind === 'freehand' && source.endpoint !== 'openai-completions') {
+    throw new Error(`Endpoint "${source.endpoint}" is not supported with engine "freehand" (FreeHand only supports openai-completions).`);
+  }
+  const defaultApi: AgentEndpointApi = source.endpoint ?? (engineKind === 'freehand' ? 'openai-completions' : 'anthropic-messages');
   sessionAgentLabel = engineKind === 'freehand' ? 'FreeHand' : 'π';
   const sessionId = randomUUID();
 
@@ -1824,7 +1836,7 @@ async function runAgentSession(source: AgentSessionSource, probeAbort: AbortCont
           }
         : { name: 'model_proxy_v3 (DEV_NO_KEY)', resolve: async () => ({ auth: {} }) },
     },
-    models: aliases.map((alias) => buildSelfModel(alias, port, sessionId)),
+    models: aliases.map((alias) => buildSelfModel(alias, port, sessionId, defaultApi)),
     api: {
       'anthropic-messages': anthropicMessagesApi(),
       'openai-completions': openAICompletionsApi(),
@@ -1904,7 +1916,7 @@ async function runAgentSession(source: AgentSessionSource, probeAbort: AbortCont
       continue;
     }
     activeAlias = choice;
-    const candidate = await buildSessionEngine(choice, 'anthropic-messages');
+    const candidate = await buildSessionEngine(choice, defaultApi);
 
     if (headless) {
       selectedAlias = choice;
@@ -1971,18 +1983,15 @@ async function runAgentSession(source: AgentSessionSource, probeAbort: AbortCont
   if (!agent) return; // unreachable, satisfies TS narrowing
 
   // -- Endpoint schema (API type) picker --
-  let selectedApi: ProxyApiType = engineKind === 'freehand' ? 'openai-completions' : 'anthropic-messages';
-  const apiChoices = [
-    { value: 'anthropic-messages' as ProxyApiType, label: 'Anthropic Messages', description: 'Default: /v1/messages (Claude format)' },
-    { value: 'openai-completions' as ProxyApiType, label: 'OpenAI Completions', description: '/v1/chat/completions (OpenAI chat format)' },
-    { value: 'openai-responses' as ProxyApiType, label: 'OpenAI Responses', description: '/v1/responses (OpenAI Responses API)' },
-    { value: 'open-responses' as ProxyApiType, label: 'Open Responses', description: '/v1/responses (Open Responses spec)' },
-    { value: 'google-generative-ai' as ProxyApiType, label: 'Google Generative AI', description: '/v1beta/models/{model}:generateContent (Gemini format)' },
-  ];
-  const apiChoice = headless || engineKind === 'freehand' ? null : await pickFromList(
-    `\nSelect endpoint schema for ${selectedAlias} (default: Anthropic Messages):`,
-    apiChoices,
-  ) as ProxyApiType | null;
+  // Skipped when --endpoint was explicitly specified on the CLI, in headless mode,
+  // or under FreeHand (which only speaks openai-completions).
+  let selectedApi: ProxyApiType = defaultApi;
+  const apiChoice = source.endpoint !== undefined || headless || engineKind === 'freehand'
+    ? null
+    : await pickFromList(
+        `\nSelect endpoint schema for ${selectedAlias} (default: Anthropic Messages):`,
+        [...AGENT_ENDPOINT_CHOICES],
+      ) as ProxyApiType | null;
   if (apiChoice) {
     selectedApi = apiChoice;
   }

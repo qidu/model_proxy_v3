@@ -12,7 +12,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { extractHeadlessAgentArgs, runCli } from '../../src/cli.js';
-import { PROXY_PROVIDER_ID, buildProxyPiModel, proxyLoopbackBaseUrl } from '../../src/utils/pi-model-catalog.js';
+import { PROXY_PROVIDER_ID, buildProxyPiModel, parseEndpointSchema, proxyLoopbackBaseUrl } from '../../src/utils/pi-model-catalog.js';
 import type { Env } from '../../src/types/shared.js';
 
 const GOOD_CONFIG = `
@@ -123,7 +123,7 @@ describe('runCli argument handling', () => {
   it('--help exits 0 and documents every command', () => {
     const result = capture(['--help'], envFor(goodPath));
     assert.equal(result.code, 0);
-    for (const command of ['--list-models', '--export-pi-models', '--export-openclaw-providers', '--validate-config', '--version', '--default-model', '--model', '--prompt', '--agent-engine']) {
+    for (const command of ['--list-models', '--export-pi-models', '--export-openclaw-providers', '--validate-config', '--version', '--default-model', '--model', '--prompt', '--agent-engine', '--endpoint']) {
       assert.ok(result.out.includes(command), `help must mention ${command}`);
     }
     assert.ok(result.out.includes('~/.pi/agent/models.json'), 'help must point --export-pi-models at the pi models file');
@@ -512,5 +512,50 @@ describe('extractHeadlessAgentArgs with --acp', () => {
   it('still requires --model and --prompt together outside --acp', () => {
     const parsed = extractHeadlessAgentArgs(['--model', 'sonnet']);
     assert.match(parsed.error ?? '', /--model and --prompt must be used together/);
+  });
+
+  it('parses --endpoint short aliases and canonical API names for --acp, --agent, and headless mode', () => {
+    assert.equal(parseEndpointSchema('messages'), 'anthropic-messages');
+    assert.equal(parseEndpointSchema('completions'), 'openai-completions');
+    assert.equal(parseEndpointSchema('responses'), 'openai-responses');
+    assert.equal(parseEndpointSchema('open-responses'), 'open-responses');
+    assert.equal(parseEndpointSchema('gemini'), 'google-generative-ai');
+    assert.equal(parseEndpointSchema('  OPENAI-RESPONSES '), 'openai-responses');
+    assert.equal(parseEndpointSchema('pi-messages'), null);
+    assert.equal(parseEndpointSchema('unknown'), null);
+
+    const acpParsed = extractHeadlessAgentArgs(['--acp', '--model', 'sonnet', '--endpoint', 'responses']);
+    assert.equal(acpParsed.error, undefined);
+    assert.equal(acpParsed.defaultModel, 'sonnet');
+    assert.equal(acpParsed.endpoint, 'openai-responses');
+    assert.deepEqual(acpParsed.rest, ['--acp']);
+
+    const agentParsed = extractHeadlessAgentArgs(['--agent', '--endpoint', 'completions']);
+    assert.equal(agentParsed.error, undefined);
+    assert.equal(agentParsed.endpoint, 'openai-completions');
+    assert.deepEqual(agentParsed.rest, ['--agent']);
+
+    const headlessParsed = extractHeadlessAgentArgs(['--model', 'sonnet', '--prompt', 'hi', '--endpoint', 'gemini']);
+    assert.equal(headlessParsed.error, undefined);
+    assert.deepEqual(headlessParsed.options, { model: 'sonnet', prompt: 'hi' });
+    assert.equal(headlessParsed.endpoint, 'google-generative-ai');
+
+    const freehandOk = extractHeadlessAgentArgs(['--acp', '--agent-engine', 'freehand', '--endpoint', 'completions']);
+    assert.equal(freehandOk.error, undefined);
+    assert.equal(freehandOk.endpoint, 'openai-completions');
+  });
+
+  it('rejects invalid, duplicate, or FreeHand-incompatible --endpoint values', () => {
+    const unknown = extractHeadlessAgentArgs(['--acp', '--endpoint', 'bogus']);
+    assert.match(unknown.error ?? '', /--endpoint must be one of:/);
+
+    const missing = extractHeadlessAgentArgs(['--agent', '--endpoint']);
+    assert.match(missing.error ?? '', /--endpoint requires a non-empty string value/);
+
+    const duplicate = extractHeadlessAgentArgs(['--acp', '--endpoint', 'messages', '--endpoint', 'responses']);
+    assert.match(duplicate.error ?? '', /--endpoint may only be given once/);
+
+    const freehandMismatch = extractHeadlessAgentArgs(['--acp', '--agent-engine', 'freehand', '--endpoint', 'responses']);
+    assert.match(freehandMismatch.error ?? '', /FreeHand only supports openai-completions/);
   });
 });

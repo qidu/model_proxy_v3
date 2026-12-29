@@ -24,7 +24,14 @@ import { piMessagesApi } from '@earendil-works/pi-ai/api/pi-messages.lazy';
 import type { Env } from './types/shared.js';
 import type { ProxyConfig } from './utils/config-loader.js';
 import { getConfiguredModelIds, getModelRouteConfig } from './utils/config-loader.js';
-import { PROXY_PROVIDER_ID, proxyBaseUrlForApi } from './utils/pi-model-catalog.js';
+import {
+  AGENT_ENDPOINT_CHOICES,
+  PROXY_PROVIDER_ID,
+  VALID_ENDPOINT_SUMMARY,
+  parseEndpointSchema,
+  proxyBaseUrlForApi,
+  type AgentEndpointApi,
+} from './utils/pi-model-catalog.js';
 import {
   createPiSessionEngine,
   type AgentEngineKind,
@@ -52,6 +59,7 @@ export interface AcpServerSource {
   shutdown: () => void;
   engine?: AgentEngineKind;
   defaultModel?: string;
+  endpoint?: AgentEndpointApi;
   /** Injectable for tests so skills CLI probing needs no subprocess. */
   probeSkillsCliFn?: (workDir: string, options?: ProbeSkillsCliOptions) => Promise<boolean>;
 }
@@ -73,6 +81,7 @@ interface AcpSessionState {
   workDir: string;
   model: string;
   engineKind: AgentEngineKind;
+  endpoint: AgentEndpointApi;
   engine: SessionEngine;
   budget: Budget;
   turnsUsed: number;
@@ -86,6 +95,7 @@ interface AcpSessionState {
 const DEFAULT_AGENT_LOOPBACK_KEY = 'sk-hi-agent-launched-in-proxy-v3';
 const MODEL_CONFIG_ID = 'model';
 const ENGINE_CONFIG_ID = 'engine';
+const ENDPOINT_CONFIG_ID = 'endpoint';
 
 const ENGINE_OPTIONS: acp.SessionConfigSelectOption[] = [
   {
@@ -191,16 +201,39 @@ function resolveDefaultEngine(source: AcpServerSource): AgentEngineKind {
   return raw;
 }
 
+function resolveDefaultEndpoint(source: AcpServerSource, engineKind: AgentEngineKind): AgentEndpointApi {
+  if (source.endpoint) {
+    if (engineKind === 'freehand' && source.endpoint !== 'openai-completions') {
+      throw acp.RequestError.internalError(
+        undefined,
+        `Endpoint "${source.endpoint}" is not supported with engine "freehand" (FreeHand only supports openai-completions).`,
+      );
+    }
+    return source.endpoint;
+  }
+  return engineKind === 'freehand' ? 'openai-completions' : 'anthropic-messages';
+}
+
 function buildConfigOptions(
   config: ProxyConfig,
   aliases: string[],
   currentModel: string,
   currentEngine: AgentEngineKind,
+  currentEndpoint: AgentEndpointApi,
 ): acp.SessionConfigOption[] {
   const modelOptions: acp.SessionConfigSelectOption[] = buildModelPickerItems(aliases, config).map((item) => ({
     value: item.value,
     name: item.label,
     description: item.description ?? null,
+  }));
+  const endpointOptions: acp.SessionConfigSelectOption[] = (
+    currentEngine === 'freehand'
+      ? AGENT_ENDPOINT_CHOICES.filter((c) => c.value === 'openai-completions')
+      : AGENT_ENDPOINT_CHOICES
+  ).map((choice) => ({
+    value: choice.value,
+    name: choice.label,
+    description: choice.description,
   }));
   return [
     {
@@ -221,6 +254,14 @@ function buildConfigOptions(
       currentValue: currentEngine,
       options: ENGINE_OPTIONS,
     },
+    {
+      id: ENDPOINT_CONFIG_ID,
+      name: 'Endpoint Schema',
+      description: 'Proxy loopback API protocol used by the agent session',
+      type: 'select',
+      currentValue: currentEndpoint,
+      options: endpointOptions,
+    },
   ];
 }
 
@@ -239,12 +280,19 @@ async function buildEngineForSession(params: {
   workDir: string;
   model: string;
   engineKind: AgentEngineKind;
+  endpoint: AgentEndpointApi;
   skillsCliAvailablePromise: Promise<boolean> | null;
 }): Promise<{ engine: SessionEngine; budget: Budget }> {
-  const { source, config, aliases, sessionId, workDir, model, engineKind, skillsCliAvailablePromise } = params;
+  const { source, config, aliases, sessionId, workDir, model, engineKind, endpoint, skillsCliAvailablePromise } = params;
   const resolveApiKey = () => resolveClientApiKeyForModel(source.env, config, model);
 
   if (engineKind === 'freehand') {
+    if (endpoint !== 'openai-completions') {
+      throw acp.RequestError.invalidParams(
+        undefined,
+        `Endpoint "${endpoint}" is not supported with engine "freehand" (FreeHand only supports openai-completions).`,
+      );
+    }
     const projectInstructions = await loadProjectInstructions(workDir);
     const engine = await createFreehandSessionEngine({
       model,
@@ -275,7 +323,7 @@ async function buildEngineForSession(params: {
             resolve: async () => ({ auth: { apiKey: resolveApiKey() } }),
           },
     },
-    models: aliases.map((alias) => buildSelfModel(alias, source.port, sessionId)),
+    models: aliases.map((alias) => buildSelfModel(alias, source.port, sessionId, endpoint)),
     api: {
       'anthropic-messages': anthropicMessagesApi(),
       'openai-completions': openAICompletionsApi(),
@@ -289,7 +337,7 @@ async function buildEngineForSession(params: {
 
   const engine = createPiSessionEngine({
     systemPrompt,
-    model: buildSelfModel(model, source.port, sessionId, 'anthropic-messages'),
+    model: buildSelfModel(model, source.port, sessionId, endpoint),
     streamFn: models.streamSimple.bind(models),
     sessionId,
     workDir,
@@ -330,6 +378,7 @@ export function createAcpAgentApp(source: AcpServerSource): {
     aliases: string[];
     defaultModel: string;
     defaultEngine: AgentEngineKind;
+    defaultEndpoint: AgentEndpointApi;
   }> => {
     const config = await source.loadConfig();
     const aliases = getConfiguredModelIds(config);
@@ -344,11 +393,13 @@ export function createAcpAgentApp(source: AcpServerSource): {
         `Model "${defaultModel}" is not configured. Available: ${aliases.join(', ')}`,
       );
     }
+    const defaultEngine = resolveDefaultEngine(source);
     return {
       config,
       aliases,
       defaultModel,
-      defaultEngine: resolveDefaultEngine(source),
+      defaultEngine,
+      defaultEndpoint: resolveDefaultEndpoint(source, defaultEngine),
     };
   };
 
@@ -383,12 +434,12 @@ export function createAcpAgentApp(source: AcpServerSource): {
         const config = await source.loadConfig();
         const aliases = getConfiguredModelIds(config);
         return {
-          configOptions: buildConfigOptions(config, aliases, session.model, session.engineKind),
+          configOptions: buildConfigOptions(config, aliases, session.model, session.engineKind, session.endpoint),
         };
       }
-      const { config, aliases, defaultModel, defaultEngine } = await loadModelsAndDefault();
+      const { config, aliases, defaultModel, defaultEngine, defaultEndpoint } = await loadModelsAndDefault();
       return {
-        configOptions: buildConfigOptions(config, aliases, defaultModel, defaultEngine),
+        configOptions: buildConfigOptions(config, aliases, defaultModel, defaultEngine, defaultEndpoint),
       };
     })
     .onRequest(acp.methods.agent.session.new, async ({ params }) => {
@@ -396,9 +447,10 @@ export function createAcpAgentApp(source: AcpServerSource): {
         throw acp.RequestError.invalidParams(undefined, 'cwd must be an absolute path.');
       }
 
-      const { config, aliases, defaultModel, defaultEngine } = await loadModelsAndDefault();
+      const { config, aliases, defaultModel, defaultEngine, defaultEndpoint } = await loadModelsAndDefault();
       let selectedModel = defaultModel;
       let selectedEngine: AgentEngineKind = defaultEngine;
+      let requestedEndpoint: AgentEndpointApi | undefined;
 
       if (params.configOptions) {
         const seenIds = new Set<string>();
@@ -415,9 +467,16 @@ export function createAcpAgentApp(source: AcpServerSource): {
             selectedModel = value;
           } else if (entry.configId === ENGINE_CONFIG_ID && (value === 'pi' || value === 'freehand')) {
             selectedEngine = value;
+          } else if (entry.configId === ENDPOINT_CONFIG_ID) {
+            const parsed = parseEndpointSchema(value);
+            if (parsed) requestedEndpoint = parsed;
           }
         }
       }
+
+      const selectedEndpoint: AgentEndpointApi = selectedEngine === 'freehand'
+        ? 'openai-completions'
+        : requestedEndpoint ?? (selectedEngine === defaultEngine ? defaultEndpoint : (source.endpoint ?? 'anthropic-messages'));
 
       const sessionId = randomUUID();
       const { dir: workDir } = await resolveWorkDir(params.cwd);
@@ -434,6 +493,7 @@ export function createAcpAgentApp(source: AcpServerSource): {
         workDir,
         model: selectedModel,
         engineKind: selectedEngine,
+        endpoint: selectedEndpoint,
         skillsCliAvailablePromise,
       });
 
@@ -443,6 +503,7 @@ export function createAcpAgentApp(source: AcpServerSource): {
         workDir,
         model: selectedModel,
         engineKind: selectedEngine,
+        endpoint: selectedEndpoint,
         engine,
         budget,
         turnsUsed: 0,
@@ -456,7 +517,7 @@ export function createAcpAgentApp(source: AcpServerSource): {
 
       return {
         sessionId,
-        configOptions: buildConfigOptions(config, aliases, selectedModel, selectedEngine),
+        configOptions: buildConfigOptions(config, aliases, selectedModel, selectedEngine, selectedEndpoint),
       };
     })
     .onRequest(acp.methods.agent.session.setConfigOption, async ({ params }) => {
@@ -473,6 +534,7 @@ export function createAcpAgentApp(source: AcpServerSource): {
       const aliases = getConfiguredModelIds(config);
       let nextModel = session.model;
       let nextEngine = session.engineKind;
+      let nextEndpoint = session.endpoint;
 
       if (params.configId === MODEL_CONFIG_ID) {
         if (!aliases.includes(params.value)) {
@@ -487,11 +549,31 @@ export function createAcpAgentApp(source: AcpServerSource): {
           throw acp.RequestError.invalidParams(undefined, `Unknown agent engine "${params.value}". Expected pi or freehand.`);
         }
         nextEngine = params.value;
+        if (nextEngine === 'freehand') {
+          nextEndpoint = 'openai-completions';
+        } else if (session.engineKind === 'freehand') {
+          nextEndpoint = source.endpoint ?? 'anthropic-messages';
+        }
+      } else if (params.configId === ENDPOINT_CONFIG_ID) {
+        const parsed = parseEndpointSchema(params.value);
+        if (!parsed) {
+          throw acp.RequestError.invalidParams(
+            undefined,
+            `Unknown endpoint schema "${params.value}". Expected one of: ${VALID_ENDPOINT_SUMMARY}`,
+          );
+        }
+        if (session.engineKind === 'freehand' && parsed !== 'openai-completions') {
+          throw acp.RequestError.invalidParams(
+            undefined,
+            `Endpoint "${parsed}" is not supported with engine "freehand" (FreeHand only supports openai-completions).`,
+          );
+        }
+        nextEndpoint = parsed;
       } else {
         throw acp.RequestError.invalidParams(undefined, `Unknown configId "${params.configId}".`);
       }
 
-      if (nextModel !== session.model || nextEngine !== session.engineKind) {
+      if (nextModel !== session.model || nextEngine !== session.engineKind || nextEndpoint !== session.endpoint) {
         if (nextEngine === 'pi' && !session.skillsCliAvailablePromise) {
           session.skillsCliAvailablePromise = runSkillsProbe(session.workDir, { signal: session.probeAbort.signal });
         }
@@ -503,17 +585,19 @@ export function createAcpAgentApp(source: AcpServerSource): {
           workDir: session.workDir,
           model: nextModel,
           engineKind: nextEngine,
+          endpoint: nextEndpoint,
           skillsCliAvailablePromise: session.skillsCliAvailablePromise,
         });
         session.model = nextModel;
         session.engineKind = nextEngine;
+        session.endpoint = nextEndpoint;
         session.engine = engine;
         session.budget = budget;
         session.updatedAt = new Date().toISOString();
       }
 
       return {
-        configOptions: buildConfigOptions(config, aliases, session.model, session.engineKind),
+        configOptions: buildConfigOptions(config, aliases, session.model, session.engineKind, session.endpoint),
       };
     })
     .onRequest(acp.methods.agent.session.list, async ({ params }) => {

@@ -166,7 +166,7 @@ describe('ACP server handshake and session management', () => {
         assert.deepEqual(init.agentCapabilities?.sessionCapabilities?.options, {});
 
         const preview = await agent.request(acp.methods.agent.session.options, { cwd: workDir });
-        assert.ok(preview.configOptions && preview.configOptions.length === 2);
+        assert.ok(preview.configOptions && preview.configOptions.length === 3);
 
         const modelOpt = preview.configOptions.find((o) => o.id === 'model');
         assert.ok(modelOpt && modelOpt.type === 'select');
@@ -183,6 +183,14 @@ describe('ACP server handshake and session management', () => {
         assert.deepEqual(
           (engineOpt.options as acp.SessionConfigSelectOption[]).map((o) => o.value),
           ['pi', 'freehand'],
+        );
+
+        const endpointOpt = preview.configOptions.find((o) => o.id === 'endpoint');
+        assert.ok(endpointOpt && endpointOpt.type === 'select');
+        assert.equal(endpointOpt.currentValue, 'anthropic-messages');
+        assert.deepEqual(
+          (endpointOpt.options as acp.SessionConfigSelectOption[]).map((o) => o.value),
+          ['anthropic-messages', 'openai-completions', 'openai-responses', 'open-responses', 'google-generative-ai'],
         );
       });
     } finally {
@@ -859,5 +867,93 @@ describe('ACP server prompt execution', () => {
         }
       },
     );
+  });
+
+  it('honors configured --endpoint and runtime session/set_config_option endpoint switching', async () => {
+    const seenPaths: string[] = [];
+    await withMockServer(
+      (req, res) => {
+        seenPaths.push(req.url ?? '');
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        if ((req.url ?? '').includes('/v1/chat/completions')) {
+          res.end(
+            openaiSse([
+              { id: 'c1', object: 'chat.completion.chunk', model: 'sonnet', choices: [{ index: 0, delta: { role: 'assistant', content: 'via completions' }, finish_reason: null }] },
+              { id: 'c1', object: 'chat.completion.chunk', model: 'sonnet', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 } },
+            ]),
+          );
+          return;
+        }
+        if ((req.url ?? '').includes('/v1/responses')) {
+          res.end(
+            [
+              `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_1', object: 'response', status: 'in_progress', model: 'sonnet', output: [] } })}\n\n`,
+              `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { id: 'msg_1', type: 'message', role: 'assistant', status: 'in_progress', content: [] } })}\n\n`,
+              `event: response.content_part.added\ndata: ${JSON.stringify({ type: 'response.content_part.added', item_id: 'msg_1', output_index: 0, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } })}\n\n`,
+              `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, content_index: 0, delta: 'via responses' })}\n\n`,
+              `event: response.output_text.done\ndata: ${JSON.stringify({ type: 'response.output_text.done', item_id: 'msg_1', output_index: 0, content_index: 0, text: 'via responses' })}\n\n`,
+              `event: response.output_item.done\ndata: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: { id: 'msg_1', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'via responses', annotations: [] }] } })}\n\n`,
+              `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_1', object: 'response', status: 'completed', model: 'sonnet', output: [{ id: 'msg_1', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'via responses', annotations: [] }] }], usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } })}\n\n`,
+            ].join(''),
+          );
+          return;
+        }
+        res.end();
+      },
+      async (port) => {
+        const { app, disposeAllSessions } = createAcpAgentApp(
+          makeSource(port, { defaultModel: 'sonnet', endpoint: 'openai-completions' }),
+        );
+        try {
+          await acp.client({ name: 'endpoint-test-client' }).connectWith(app, async (agent) => {
+            await agent.request(acp.methods.agent.initialize, { protocolVersion: acp.PROTOCOL_VERSION });
+
+            const preview = await agent.request(acp.methods.agent.session.options, { cwd: workDir });
+            assert.equal(preview.configOptions?.find((o) => o.id === 'endpoint')?.currentValue, 'openai-completions');
+
+            await agent.buildSession(workDir).withSession(async (session) => {
+              const p1 = session.prompt('first');
+              const t1 = await session.readText();
+              assert.equal((await p1).stopReason, 'end_turn');
+              assert.equal(t1, 'via completions');
+
+              // Switch endpoint schema at runtime using short alias 'responses'
+              const updated = await agent.request(acp.methods.agent.session.setConfigOption, {
+                sessionId: session.sessionId,
+                configId: 'endpoint',
+                value: 'responses',
+              });
+              assert.equal(updated.configOptions.find((o) => o.id === 'endpoint')?.currentValue, 'openai-responses');
+
+              const p2 = session.prompt('second');
+              const t2 = await session.readText();
+              assert.equal((await p2).stopReason, 'end_turn');
+              assert.equal(t2, 'via responses');
+
+              // Switching engine to freehand locks endpoint to openai-completions and rejects others
+              const toFreehand = await agent.request(acp.methods.agent.session.setConfigOption, {
+                sessionId: session.sessionId,
+                configId: 'engine',
+                value: 'freehand',
+              });
+              assert.equal(toFreehand.configOptions.find((o) => o.id === 'endpoint')?.currentValue, 'openai-completions');
+              await assert.rejects(
+                () =>
+                  agent.request(acp.methods.agent.session.setConfigOption, {
+                    sessionId: session.sessionId,
+                    configId: 'endpoint',
+                    value: 'responses',
+                  }),
+                (err: unknown) => err instanceof acp.RequestError && err.code === -32602,
+              );
+            });
+          });
+        } finally {
+          disposeAllSessions();
+        }
+      },
+    );
+
+    assert.deepEqual(seenPaths, ['/v1/chat/completions', '/v1/responses']);
   });
 });

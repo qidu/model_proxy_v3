@@ -1719,4 +1719,100 @@ describe('startAgentSession non-TUI mode', () => {
       });
     }
   });
+
+  it('routes headless Pi mode through the configured --endpoint schema and rejects FreeHand mismatches', async () => {
+    const { createServer } = await import('node:http');
+    const requests: Array<{ path: string; body: any }> = [];
+    const output: string[] = [];
+    const originalLog = console.log;
+    const originalWrite = process.stdout.write;
+    const originalTraj = process.env.TRAJ;
+
+    const upstream = createServer((req, res) => {
+      let raw = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { raw += chunk; });
+      req.on('end', () => {
+        requests.push({ path: req.url ?? '', body: JSON.parse(raw) });
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(
+          [
+            `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', model: 'sample', choices: [{ index: 0, delta: { role: 'assistant', content: 'endpoint ok' }, finish_reason: null }] })}\n\n`,
+            `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', model: 'sample', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } })}\n\n`,
+            'data: [DONE]\n\n',
+          ].join(''),
+        );
+      });
+    });
+    await new Promise<void>((resolveListen) => upstream.listen(0, '127.0.0.1', resolveListen));
+    const address = upstream.address();
+    assert.ok(address && typeof address === 'object');
+
+    console.log = () => {};
+    process.stdout.write = ((chunk: unknown, ...args: unknown[]) => {
+      if (chunk === 'endpoint ok' || chunk === '\n') {
+        output.push(chunk);
+        const callback = args.find((arg): arg is (error?: Error | null) => void => typeof arg === 'function');
+        callback?.();
+        return true;
+      }
+      return (originalWrite as (this: NodeJS.WriteStream, value: unknown, ...rest: unknown[]) => boolean).call(
+        process.stdout,
+        chunk,
+        ...args,
+      );
+    }) as typeof process.stdout.write;
+    process.env.TRAJ = '0';
+
+    try {
+      const { startAgentSession } = await import('../../src/agent-session.js');
+      const loadConfig = async () => ({
+        models: {
+          default: {
+            base_url: 'http://127.0.0.1:1',
+            upstream_mode: 'anthropic-messages' as const,
+            api_key: 'test-key',
+            sample: { target: 'sample-upstream' },
+          },
+        },
+      });
+
+      await startAgentSession({
+        env: {},
+        port: address.port,
+        model: 'sample',
+        prompt: 'Reply via completions',
+        engine: 'pi',
+        endpoint: 'openai-completions',
+        loadConfig,
+      });
+
+      assert.equal(output.join(''), 'endpoint ok\n');
+      assert.equal(requests.length, 1);
+      assert.equal(new URL(requests[0].path, 'http://loopback').pathname, '/v1/chat/completions');
+
+      await assert.rejects(
+        () =>
+          startAgentSession({
+            env: {},
+            port: address.port,
+            model: 'sample',
+            prompt: 'Mismatch',
+            engine: 'freehand',
+            endpoint: 'openai-responses',
+            loadConfig,
+          }),
+        /FreeHand only supports openai-completions/,
+      );
+    } finally {
+      console.log = originalLog;
+      process.stdout.write = originalWrite;
+      if (originalTraj === undefined) delete process.env.TRAJ;
+      else process.env.TRAJ = originalTraj;
+      await new Promise<void>((resolveClose, rejectClose) => {
+        upstream.close((error) => error ? rejectClose(error) : resolveClose());
+        upstream.closeAllConnections();
+      });
+    }
+  });
 });

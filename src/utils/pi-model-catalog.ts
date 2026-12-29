@@ -20,6 +20,64 @@ export type ProxyApiType =
   | 'google-generative-ai'
   | 'pi-messages';
 
+/**
+ * Endpoint schemas served by this proxy that built-in agent sessions (`--agent`
+ * and `--acp`) can target. Excludes `pi-messages`, which the proxy does not serve.
+ */
+export const AGENT_ENDPOINT_APIS = [
+  'anthropic-messages',
+  'openai-completions',
+  'openai-responses',
+  'open-responses',
+  'google-generative-ai',
+] as const;
+
+export type AgentEndpointApi = (typeof AGENT_ENDPOINT_APIS)[number];
+
+export interface AgentEndpointChoice {
+  value: AgentEndpointApi;
+  label: string;
+  description: string;
+}
+
+export const AGENT_ENDPOINT_CHOICES: readonly AgentEndpointChoice[] = [
+  { value: 'anthropic-messages', label: 'Anthropic Messages', description: 'Default: /v1/messages (Claude format)' },
+  { value: 'openai-completions', label: 'OpenAI Completions', description: '/v1/chat/completions (OpenAI chat format)' },
+  { value: 'openai-responses', label: 'OpenAI Responses', description: '/v1/responses (OpenAI Responses API)' },
+  { value: 'open-responses', label: 'Open Responses', description: '/v1/responses (Open Responses spec)' },
+  { value: 'google-generative-ai', label: 'Google Generative AI', description: '/v1beta/models/{model}:generateContent (Gemini format)' },
+];
+
+export const VALID_ENDPOINT_SUMMARY =
+  'messages (anthropic-messages), completions (openai-completions), responses (openai-responses), open-responses, gemini (google-generative-ai)';
+
+const ENDPOINT_SCHEMA_ALIASES: Record<string, AgentEndpointApi> = {
+  'messages': 'anthropic-messages',
+  'anthropic': 'anthropic-messages',
+  'claude': 'anthropic-messages',
+  'anthropic-messages': 'anthropic-messages',
+  'completions': 'openai-completions',
+  'chat': 'openai-completions',
+  'chat-completions': 'openai-completions',
+  'openai-completions': 'openai-completions',
+  'responses': 'openai-responses',
+  'openai-responses': 'openai-responses',
+  'open-responses': 'open-responses',
+  'gemini': 'google-generative-ai',
+  'google': 'google-generative-ai',
+  'generate-content': 'google-generative-ai',
+  'google-generative-ai': 'google-generative-ai',
+};
+
+/**
+ * Parse a CLI/config endpoint schema value (short alias like `completions`,
+ * `responses`, `messages`, `gemini`, or full `ProxyApiType`) into its canonical
+ * `AgentEndpointApi`, or `null` when unrecognized.
+ */
+export function parseEndpointSchema(raw: string): AgentEndpointApi | null {
+  return ENDPOINT_SCHEMA_ALIASES[raw.trim().toLowerCase()] ?? null;
+}
+
 export interface ProxyPiModel {
   id: string;
   name: string;

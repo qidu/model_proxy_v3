@@ -291,8 +291,21 @@ function main(): void {
   }
 
   const interactiveStdoutMode = env.AGENT === 'true' || env.AGENT === '1' || process.env.TUI === 'true' || process.env.TUI === '1';
+  const agentStartupMode = acpEnabled || Boolean(headlessAgentOptions) || env.AGENT === 'true' || env.AGENT === '1';
   if (headlessAgentOptions && (rpcEnabled || acpEnabled || process.env.TUI === 'true' || process.env.TUI === '1')) {
     console.error('[FATAL] --model/--prompt cannot be combined with --rpc, --acp, or --tui.');
+    process.exit(2);
+  }
+  if (headlessArgs.endpoint !== undefined && !agentStartupMode) {
+    console.error('[FATAL] --endpoint can only be used with --acp, --agent, or --model/--prompt.');
+    process.exit(2);
+  }
+  if (
+    headlessArgs.endpoint !== undefined
+    && (headlessArgs.engine ?? env.AGENT_ENGINE ?? 'pi') === 'freehand'
+    && headlessArgs.endpoint !== 'openai-completions'
+  ) {
+    console.error(`[FATAL] --endpoint "${headlessArgs.endpoint}" is not supported with FreeHand (FreeHand only supports openai-completions).`);
     process.exit(2);
   }
 
@@ -397,10 +410,11 @@ function main(): void {
 
     if (headlessAgentOptions || (agentEnabled && process.stdin.isTTY && process.stdout.isTTY)) {
       const resolvedEngine = headlessArgs.engine ?? env.AGENT_ENGINE ?? 'pi';
+      const endpointDetail = headlessArgs.endpoint ? `, endpoint: ${headlessArgs.endpoint}` : '';
       if (headlessAgentOptions) {
-        console.info(`[INFO] Starting headless agent session (engine: ${resolvedEngine}, model: ${headlessAgentOptions.model})`);
+        console.info(`[INFO] Starting headless agent session (engine: ${resolvedEngine}, model: ${headlessAgentOptions.model}${endpointDetail})`);
       } else {
-        console.info(`[INFO] Starting agent TUI session (engine: ${resolvedEngine})`);
+        console.info(`[INFO] Starting agent TUI session (engine: ${resolvedEngine}${endpointDetail})`);
       }
       // Lazy import: pi-agent-core/pi-tui/pi-ai are devDependencies, not shipped in the production image
       const { startAgentSession } = await import('./agent-session.js');
@@ -412,6 +426,7 @@ function main(): void {
         },
         port,
         engine: headlessArgs.engine,
+        endpoint: headlessArgs.endpoint,
         ...headlessAgentOptions,
       }).catch((err) => {
         headlessAgentFailed = headlessAgentOptions !== undefined;
@@ -465,7 +480,8 @@ function main(): void {
       } else if (acpEnabled) {
         const resolvedEngine = headlessArgs.engine ?? env.AGENT_ENGINE ?? 'pi';
         const modelDetail = headlessArgs.defaultModel ? `, default model: ${headlessArgs.defaultModel}` : '';
-        console.info(`[INFO] Starting ACP server over stdio (engine: ${resolvedEngine}${modelDetail})`);
+        const endpointDetail = headlessArgs.endpoint ? `, endpoint: ${headlessArgs.endpoint}` : '';
+        console.info(`[INFO] Starting ACP server over stdio (engine: ${resolvedEngine}${modelDetail}${endpointDetail})`);
         // Lazy import: @agentclientprotocol/sdk + pi-agent-core are devDependencies,
         // bundled into the SEA blob like agent-session.js. Starting inside the
         // listen callback guarantees the loopback proxy port is bound before the
@@ -481,6 +497,7 @@ function main(): void {
           shutdown,
           engine: headlessArgs.engine,
           defaultModel: headlessArgs.defaultModel,
+          endpoint: headlessArgs.endpoint,
         });
       }
     }

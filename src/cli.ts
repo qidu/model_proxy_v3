@@ -26,7 +26,14 @@ import {
   type OpenClawProviderModelConfig,
   type ProxyConfig,
 } from './utils/config-loader.js';
-import { PROXY_PROVIDER_ID, buildProxyPiModel, proxyLoopbackBaseUrl } from './utils/pi-model-catalog.js';
+import {
+  PROXY_PROVIDER_ID,
+  VALID_ENDPOINT_SUMMARY,
+  buildProxyPiModel,
+  parseEndpointSchema,
+  proxyLoopbackBaseUrl,
+  type AgentEndpointApi,
+} from './utils/pi-model-catalog.js';
 
 const USAGE = `Usage: model-proxy-v3 [command]
 
@@ -47,7 +54,8 @@ Modes:
                                Mutually exclusive with --acp, --agent, and --tui.
   --acp                        Serve the Agent Client Protocol (ACP v1) agent server
                                on stdio (newline-delimited JSON) alongside the HTTP
-                               server. Supports optional --model and --agent-engine.
+                               server. Supports optional --model, --agent-engine,
+                               and --endpoint.
                                Mutually exclusive with --rpc, --agent, --tui, and --prompt.
   --tui                        Start the live terminal dashboard alongside the HTTP
                                server (same as TUI=true). Requires a TTY.
@@ -58,6 +66,12 @@ Modes:
                                a TUI, print the assistant reply, and exit.
   --agent-engine <pi|freehand>  Select the agent implementation (default: pi;
                                same as AGENT_ENGINE). FreeHand uses OpenAI Completions.
+  --endpoint <schema>          Set the proxy endpoint schema for --acp, --agent, or
+                               --model/--prompt (skips interactive schema picker).
+                               Values: messages (anthropic-messages, Pi default),
+                               completions (openai-completions, FreeHand only),
+                               responses (openai-responses), open-responses,
+                               gemini (google-generative-ai).
   --dashboard                  Persist token stats to model_proxy_tokens.jsonl and
                                restore them at startup (same as DASHBOARD=true).
                                Implied by --tui and --agent; composes with any mode.
@@ -97,6 +111,7 @@ export function extractHeadlessAgentArgs(argv: string[]): {
   options?: HeadlessAgentOptions;
   defaultModel?: string;
   engine?: AgentEngineKind;
+  endpoint?: AgentEndpointApi;
   error?: string;
 } {
   const rest: string[] = [];
@@ -104,11 +119,12 @@ export function extractHeadlessAgentArgs(argv: string[]): {
   let model: string | undefined;
   let prompt: string | undefined;
   let engine: AgentEngineKind | undefined;
+  let endpoint: AgentEndpointApi | undefined;
   let error: string | undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg !== '--model' && arg !== '--prompt' && arg !== '--agent-engine') {
+    if (arg !== '--model' && arg !== '--prompt' && arg !== '--agent-engine' && arg !== '--endpoint') {
       rest.push(arg);
       continue;
     }
@@ -123,12 +139,20 @@ export function extractHeadlessAgentArgs(argv: string[]): {
     } else if (arg === '--prompt') {
       if (prompt !== undefined) error ??= '--prompt may only be given once';
       prompt = value;
-    } else {
+    } else if (arg === '--agent-engine') {
       if (engine !== undefined) error ??= '--agent-engine may only be given once';
       if (value !== 'pi' && value !== 'freehand') {
         error ??= '--agent-engine must be pi or freehand';
       } else {
         engine = value;
+      }
+    } else {
+      if (endpoint !== undefined) error ??= '--endpoint may only be given once';
+      const parsed = parseEndpointSchema(value);
+      if (!parsed) {
+        error ??= `--endpoint must be one of: ${VALID_ENDPOINT_SUMMARY}`;
+      } else {
+        endpoint = parsed;
       }
     }
     i++;
@@ -141,16 +165,21 @@ export function extractHeadlessAgentArgs(argv: string[]): {
   } else if ((model === undefined) !== (prompt === undefined)) {
     error ??= '--model and --prompt must be used together';
   }
+  if (engine === 'freehand' && endpoint !== undefined && endpoint !== 'openai-completions') {
+    error ??= `--endpoint "${endpoint}" is not supported with --agent-engine freehand (FreeHand only supports openai-completions)`;
+  }
   if (error) return { rest, error };
   const result: {
     rest: string[];
     options?: HeadlessAgentOptions;
     defaultModel?: string;
     engine?: AgentEngineKind;
+    endpoint?: AgentEndpointApi;
   } = { rest };
   if (acpMode && model !== undefined) result.defaultModel = model;
   if (!acpMode && model !== undefined && prompt !== undefined) result.options = { model, prompt };
   if (engine !== undefined) result.engine = engine;
+  if (endpoint !== undefined) result.endpoint = endpoint;
   return result;
 }
 
