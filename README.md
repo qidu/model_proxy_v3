@@ -1010,10 +1010,25 @@ npm run server -- --agent-engine freehand --model smart-coder --prompt "Summariz
 ```
 
 Both model/prompt flags are required. `--agent` is optional and does not change the one-shot
-behavior; this mode cannot be combined with `--tui` or `--rpc`. The default budget is
+behavior; this mode cannot be combined with `--tui`, `--rpc`, or `--acp`. The default budget is
 50,000,000 tokens / 100 turns for Pi or 20,000,000 tokens / 30 turns for FreeHand. Headless
 mode uses the same tools and safety limits as the selected interactive session below, but
 skips model verification and all interactive pickers.
+
+**ACP server (`--acp`):** exposes the proxy's built-in Pi and FreeHand agent sessions over the
+[Agent Client Protocol (ACP v1)](https://agentclientprotocol.github.io/typescript-sdk/) using
+newline-delimited JSON-RPC on stdin/stdout (all proxy logs go to stderr). Mutually exclusive
+with `--rpc`, `--tui`, `--agent`, and `--prompt`; accepts optional `--model` and `--agent-engine`:
+
+```bash
+npm run server -- --acp
+npm run server -- --acp --model smart-coder --agent-engine freehand
+```
+
+Supports `initialize`, `session/options`, `session/new`, `session/set_config_option` (`model`
+and `engine`), `session/list`, `session/close`, `session/prompt`, `session/cancel`, and
+streaming `session/update` notifications (`agent_message_chunk`, `agent_thought_chunk`,
+`tool_call`, `tool_call_update`). Closing stdin shuts down the proxy cleanly.
 
 Start an interactive agent session alongside the loopback proxy—useful for exercising the
 proxy's routing, quotas, and transforms through a real agent loop without a separate client:

@@ -322,10 +322,30 @@ export class FreehandSessionEngine implements SessionEngine {
         if (signal.aborted) return;
         const call = calls[index];
         if (!call.id) call.id = `call_${this.turns}_${index + 1}`;
-        await this.emit({ type: 'tool_execution_start', toolName: call.function.name });
+        let parsedArgs: unknown = call.function.arguments;
+        try {
+          parsedArgs = JSON.parse(call.function.arguments || '{}');
+        } catch {
+          // keep raw arguments string for diagnostics; runTool surfaces the JSON error
+        }
+        await this.emit({
+          type: 'tool_execution_start',
+          toolName: call.function.name,
+          toolCallId: call.id,
+          args: parsedArgs,
+        });
         const output = await this.runTool(call, signal);
+        const isError = output.startsWith('bash: arguments are not valid JSON')
+          || output.startsWith('bash: the tool call failed')
+          || output.startsWith('unknown tool ');
         this.messages.push({ role: 'tool', tool_call_id: call.id, content: output });
-        await this.emit({ type: 'tool_execution_end', toolName: call.function.name });
+        await this.emit({
+          type: 'tool_execution_end',
+          toolName: call.function.name,
+          toolCallId: call.id,
+          result: output,
+          isError,
+        });
       }
       if (signal.aborted) return;
       await this.loadTranscriptIfEdited();

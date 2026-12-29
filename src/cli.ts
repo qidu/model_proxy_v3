@@ -44,7 +44,11 @@ Commands:
 Modes:
   --rpc                        Serve the JSON-RPC 2.0 control channel on stdio
                                (newline-delimited JSON) alongside the HTTP server.
-                               Mutually exclusive with the AGENT and TUI modes.
+                               Mutually exclusive with --acp, --agent, and --tui.
+  --acp                        Serve the Agent Client Protocol (ACP v1) agent server
+                               on stdio (newline-delimited JSON) alongside the HTTP
+                               server. Supports optional --model and --agent-engine.
+                               Mutually exclusive with --rpc, --agent, --tui, and --prompt.
   --tui                        Start the live terminal dashboard alongside the HTTP
                                server (same as TUI=true). Requires a TTY.
   --agent                      Start the interactive agent session alongside the
@@ -91,10 +95,12 @@ export interface HeadlessAgentOptions {
 export function extractHeadlessAgentArgs(argv: string[]): {
   rest: string[];
   options?: HeadlessAgentOptions;
+  defaultModel?: string;
   engine?: AgentEngineKind;
   error?: string;
 } {
   const rest: string[] = [];
+  const acpMode = argv.includes('--acp');
   let model: string | undefined;
   let prompt: string | undefined;
   let engine: AgentEngineKind | undefined;
@@ -128,12 +134,22 @@ export function extractHeadlessAgentArgs(argv: string[]): {
     i++;
   }
 
-  if ((model === undefined) !== (prompt === undefined)) {
+  if (acpMode) {
+    if (prompt !== undefined) {
+      error ??= '--prompt cannot be combined with --acp';
+    }
+  } else if ((model === undefined) !== (prompt === undefined)) {
     error ??= '--model and --prompt must be used together';
   }
   if (error) return { rest, error };
-  const result: { rest: string[]; options?: HeadlessAgentOptions; engine?: AgentEngineKind } = { rest };
-  if (model !== undefined && prompt !== undefined) result.options = { model, prompt };
+  const result: {
+    rest: string[];
+    options?: HeadlessAgentOptions;
+    defaultModel?: string;
+    engine?: AgentEngineKind;
+  } = { rest };
+  if (acpMode && model !== undefined) result.defaultModel = model;
+  if (!acpMode && model !== undefined && prompt !== undefined) result.options = { model, prompt };
   if (engine !== undefined) result.engine = engine;
   return result;
 }

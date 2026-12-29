@@ -270,6 +270,7 @@ function main(): void {
   // --dashboard into the TUI/AGENT/DASHBOARD env vars that the rest of this file reads.
   const argv = process.argv.slice(2);
   const rpcEnabled = argv.includes('--rpc');
+  const acpEnabled = argv.includes('--acp');
   const headlessArgs = extractHeadlessAgentArgs(argv);
   const informationalCommand = argv.includes('--help') || argv.includes('-h') || argv.includes('--version');
   if (headlessArgs.error && !informationalCommand) {
@@ -286,18 +287,26 @@ function main(): void {
   }
 
   const interactiveStdoutMode = env.AGENT === 'true' || env.AGENT === '1' || process.env.TUI === 'true' || process.env.TUI === '1';
-  if (headlessAgentOptions && (rpcEnabled || process.env.TUI === 'true' || process.env.TUI === '1')) {
-    console.error('[FATAL] --model/--prompt cannot be combined with --rpc or --tui.');
+  if (headlessAgentOptions && (rpcEnabled || acpEnabled || process.env.TUI === 'true' || process.env.TUI === '1')) {
+    console.error('[FATAL] --model/--prompt cannot be combined with --rpc, --acp, or --tui.');
     process.exit(2);
   }
 
-  // --rpc, TUI and AGENT all want stdout (RPC frames vs. TUI rendering vs. agent
-  // output), so combining them is a startup error rather than a silent winner.
+  // --rpc, --acp, TUI and AGENT all want stdout (RPC/ACP frames vs. TUI rendering
+  // vs. agent output), so combining them is a startup error rather than a silent winner.
+  if (rpcEnabled && acpEnabled) {
+    console.error('[FATAL] --rpc cannot be combined with --acp: both own stdout.');
+    process.exit(2);
+  }
   if (rpcEnabled && interactiveStdoutMode) {
     console.error('[FATAL] --rpc cannot be combined with AGENT or TUI: all three own stdout.');
     process.exit(2);
   }
-  if (headlessAgentOptions && !process.env.LOG_LEVEL) {
+  if (acpEnabled && interactiveStdoutMode) {
+    console.error('[FATAL] --acp cannot be combined with AGENT or TUI: all three own stdout.');
+    process.exit(2);
+  }
+  if ((headlessAgentOptions || acpEnabled) && !process.env.LOG_LEVEL) {
     env.LOG_LEVEL = 'warn';
   }
 
@@ -318,6 +327,7 @@ function main(): void {
   const server = createServer(createNodeRequestHandler(env));
   let stopTui: (() => void) | undefined;
   let stopRpc: (() => void) | undefined;
+  let stopAcp: (() => void) | undefined;
   let agentSessionPromise: Promise<void> | undefined;
   let headlessAgentFailed = false;
 
@@ -340,10 +350,10 @@ function main(): void {
     const persistenceEnabled = dashboardEnabled || tuiEnabled || dumpEnabled;
     setStatsPersistenceEnabled(persistenceEnabled);
 
-    // Retention window: 31 days when any mode flag is set (--dashboard/--tui/--agent/--rpc),
+    // Retention window: 31 days when any mode flag is set (--dashboard/--tui/--agent/--rpc/--acp),
     // 1 day in plain proxy mode. This controls the in-memory tokenHeatmapEvents cap,
     // which feeds global token limit enforcement (1w/1m windows) and the dashboard heatmap.
-    const anyModeFlag = dashboardEnabled || tuiEnabled || agentEnabled || rpcEnabled || dumpEnabled;
+    const anyModeFlag = dashboardEnabled || tuiEnabled || agentEnabled || rpcEnabled || acpEnabled || dumpEnabled;
     setTokenRetentionWindow(anyModeFlag ? 31 : 1);
 
     if (agentEnabled && tuiEnabled) {
@@ -382,6 +392,12 @@ function main(): void {
     }
 
     if (headlessAgentOptions || (agentEnabled && process.stdin.isTTY && process.stdout.isTTY)) {
+      const resolvedEngine = headlessArgs.engine ?? env.AGENT_ENGINE ?? 'pi';
+      if (headlessAgentOptions) {
+        console.info(`[INFO] Starting headless agent session (engine: ${resolvedEngine}, model: ${headlessAgentOptions.model})`);
+      } else {
+        console.info(`[INFO] Starting agent TUI session (engine: ${resolvedEngine})`);
+      }
       // Lazy import: pi-agent-core/pi-tui/pi-ai are devDependencies, not shipped in the production image
       const { startAgentSession } = await import('./agent-session.js');
       agentSessionPromise = startAgentSession({
@@ -442,6 +458,26 @@ function main(): void {
           port,
           shutdown,
         });
+      } else if (acpEnabled) {
+        const resolvedEngine = headlessArgs.engine ?? env.AGENT_ENGINE ?? 'pi';
+        const modelDetail = headlessArgs.defaultModel ? `, default model: ${headlessArgs.defaultModel}` : '';
+        console.info(`[INFO] Starting ACP server over stdio (engine: ${resolvedEngine}${modelDetail})`);
+        // Lazy import: @agentclientprotocol/sdk + pi-agent-core are devDependencies,
+        // bundled into the SEA blob like agent-session.js. Starting inside the
+        // listen callback guarantees the loopback proxy port is bound before the
+        // first ACP session/prompt can fire.
+        const { startAcpServer } = await import('./acp-server.js');
+        stopAcp = startAcpServer({
+          env,
+          loadConfig: async (forceReload?: boolean) => {
+            if (forceReload) clearProxyConfigCache();
+            return loadProxyConfig(env);
+          },
+          port,
+          shutdown,
+          engine: headlessArgs.engine,
+          defaultModel: headlessArgs.defaultModel,
+        });
       }
     }
   });
@@ -456,6 +492,7 @@ function main(): void {
     shuttingDown = true;
     stopTui?.();
     stopRpc?.();
+    stopAcp?.();
     server.close(() => process.exit(exitCode));
     server.closeAllConnections();
   }

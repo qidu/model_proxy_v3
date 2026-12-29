@@ -28,11 +28,11 @@
 
 /**
  * Startup modes rather than runCli() commands: runCli() rejects unknown args, so
- * server.ts strips these before scanning argv. `--rpc`, `--tui` and `--agent`
- * also each own stdout, which is why server.ts refuses to combine them;
+ * server.ts strips these before scanning argv. `--rpc`, `--acp`, `--tui` and
+ * `--agent` also each own stdout, which is why server.ts refuses to combine them;
  * `--dashboard` claims no output and composes with any of them.
  */
-export const MODE_FLAGS = ['--rpc', '--tui', '--agent', '--dashboard'] as const;
+export const MODE_FLAGS = ['--rpc', '--acp', '--tui', '--agent', '--dashboard'] as const;
 
 export function applyModeFlags(argv: readonly string[]): void {
   if (argv.includes('--tui')) {

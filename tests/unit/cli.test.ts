@@ -493,3 +493,24 @@ describe('buildProxyPiModel', () => {
     assert.equal(model.provider, PROXY_PROVIDER_ID);
   });
 });
+
+describe('extractHeadlessAgentArgs with --acp', () => {
+  it('allows --acp with optional --model and --agent-engine without --prompt', () => {
+    const parsed = extractHeadlessAgentArgs(['--acp', '--model', 'sonnet', '--agent-engine', 'freehand']);
+    assert.equal(parsed.error, undefined);
+    assert.equal(parsed.options, undefined);
+    assert.equal(parsed.defaultModel, 'sonnet');
+    assert.equal(parsed.engine, 'freehand');
+    assert.deepEqual(parsed.rest, ['--acp']);
+  });
+
+  it('rejects --prompt when combined with --acp', () => {
+    const parsed = extractHeadlessAgentArgs(['--acp', '--model', 'sonnet', '--prompt', 'hi']);
+    assert.match(parsed.error ?? '', /--prompt cannot be combined with --acp/);
+  });
+
+  it('still requires --model and --prompt together outside --acp', () => {
+    const parsed = extractHeadlessAgentArgs(['--model', 'sonnet']);
+    assert.match(parsed.error ?? '', /--model and --prompt must be used together/);
+  });
+});

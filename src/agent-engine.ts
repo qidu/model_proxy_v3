@@ -18,8 +18,9 @@ export interface SessionEngineBudget {
 
 export type SessionEngineEvent =
   | { type: 'text_delta'; delta: string }
-  | { type: 'tool_execution_start'; toolName: string }
-  | { type: 'tool_execution_end'; toolName: string }
+  | { type: 'thought_delta'; delta: string }
+  | { type: 'tool_execution_start'; toolName: string; toolCallId?: string; args?: unknown }
+  | { type: 'tool_execution_end'; toolName: string; toolCallId?: string; result?: unknown; isError?: boolean }
   | { type: 'turn_end'; usage?: SessionEngineUsage }
   | { type: 'agent_end'; error?: string };
 
@@ -80,11 +81,25 @@ export class PiSessionEngine implements SessionEngine {
       if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
         return listener({ type: 'text_delta', delta: event.assistantMessageEvent.delta });
       }
+      if (event.type === 'message_update' && event.assistantMessageEvent.type === 'thinking_delta') {
+        return listener({ type: 'thought_delta', delta: event.assistantMessageEvent.delta });
+      }
       if (event.type === 'tool_execution_start') {
-        return listener({ type: 'tool_execution_start', toolName: event.toolName });
+        return listener({
+          type: 'tool_execution_start',
+          toolName: event.toolName,
+          toolCallId: event.toolCallId,
+          args: event.args,
+        });
       }
       if (event.type === 'tool_execution_end') {
-        return listener({ type: 'tool_execution_end', toolName: event.toolName });
+        return listener({
+          type: 'tool_execution_end',
+          toolName: event.toolName,
+          toolCallId: event.toolCallId,
+          result: event.result,
+          isError: event.isError,
+        });
       }
       if (event.type === 'turn_end') {
         return listener({ type: 'turn_end', usage: piUsage(event) });

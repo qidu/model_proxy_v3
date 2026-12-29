@@ -1111,7 +1111,7 @@ async function isWritable(dir: string): Promise<boolean> {
 }
 
 /** Resolve the user-chosen working directory, creating it if needed and falling back to /tmp when unwritable. Returns the final dir plus a note if a fallback happened. */
-async function resolveWorkDir(input: string): Promise<{ dir: string; fallbackNotice: string | null }> {
+export async function resolveWorkDir(input: string): Promise<{ dir: string; fallbackNotice: string | null }> {
   const requested = resolve(input.trim() || process.cwd());
   try {
     await mkdir(requested, { recursive: true });
@@ -1129,7 +1129,7 @@ async function resolveWorkDir(input: string): Promise<{ dir: string; fallbackNot
   };
 }
 
-async function loadProjectInstructions(workDir: string): Promise<string> {
+export async function loadProjectInstructions(workDir: string): Promise<string> {
   for (const filename of SYSTEM_PROMPT_FILENAMES) {
     try {
       const content = await readFile(join(workDir, filename), 'utf-8');
@@ -1141,7 +1141,7 @@ async function loadProjectInstructions(workDir: string): Promise<string> {
   return '';
 }
 
-async function loadSystemPrompt(workDir: string): Promise<string> {
+export async function loadSystemPrompt(workDir: string): Promise<string> {
   return await loadProjectInstructions(workDir) || DEFAULT_SYSTEM_PROMPT;
 }
 

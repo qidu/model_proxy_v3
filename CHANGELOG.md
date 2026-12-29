@@ -5,6 +5,10 @@ Historical changes to `model_proxy_v3`. For current usage documentation, see
 
 ## Latest Changes
 
+### feat(agent): add ACP v1 server mode (`--acp`) over stdio
+
+Adds an Agent Client Protocol (ACP v1) agent server (`src/acp-server.ts`) built on `@agentclientprotocol/sdk` and exposed via the new `--acp` startup mode flag (mutually exclusive with `--rpc`, `--tui`, `--agent`, and `--prompt`, supporting optional `--model` and `--agent-engine pi|freehand`). The server speaks newline-delimited JSON-RPC over stdin/stdout alongside the loopback proxy HTTP server, supports `initialize`, `session/options`, `session/new`, `session/set_config_option` (`model` and `engine`), `session/list`, `session/close`, `session/prompt`, and `session/cancel`, streams `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, and `tool_call_update` notifications from Pi and FreeHand sessions, and shuts down cleanly on stdin EOF.
+
 ### fix(agent): overlap offline `skills` CLI probe so startup reaches model selection immediately
 
 Pi agent startup (`src/agent-session.ts`) no longer blocks before model selection on `npx skills --version`. The probe now runs `npx --no-install --offline -- skills --version` (preventing npm 7+ from contacting the registry or downloading on a cold cache, including in headless `--agent --model ... --prompt ...` runs), starts immediately after `workDir` is resolved so it overlaps with skill discovery, skill multi-select, config loading, and model picking, is awaited once on engine construction (emitting the unavailable warning at most once), and aborts cleanly if the session exits early.

@@ -218,7 +218,7 @@ describe('applyModeFlags', () => {
 
 describe('MODE_FLAGS', () => {
   it('lists exactly the startup modes server.ts strips before runCli', () => {
-    assert.deepEqual([...MODE_FLAGS], ['--rpc', '--tui', '--agent', '--dashboard']);
+    assert.deepEqual([...MODE_FLAGS], ['--rpc', '--acp', '--tui', '--agent', '--dashboard']);
   });
 
   it('every mode flag is rejected by runCli, which is why server.ts must strip them', () => {
