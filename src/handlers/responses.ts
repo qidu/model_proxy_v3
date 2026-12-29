@@ -41,6 +41,12 @@ import { createRefAwareJsonBody } from '../utils/ref-serializer.js';
 import { receiveResponseBody, receiveJsonResponse, withResponseText } from '../utils/spool-response.js';
 import { admitResponseMaterialization, type AdmissionLease } from '../utils/spool-admission.js';
 import { getSpoolConfig } from '../utils/spool.js';
+import {
+  detectResponsesSpec,
+  canonicalizeOpenResponsesRequestForOpenAI,
+  formatOpenResponsesResource,
+  createOpenResponsesSseTransformStream,
+} from '../utils/responses-spec.js';
 
 /**
  * Short-lived store: tool call ID → reasoning_content string.
@@ -111,28 +117,95 @@ export async function handleResponsesRequest(
   // used by the messages handler: `const targetModelId = modelId || claudeRequest.model`
   const model = modelId || (requestBody.model as string) || 'unknown';
 
-  activeLogger.debug(requestId, `Responses API request (stream=${isStreaming}, mode=${upstreamMode}, model=${model}): ${targetUrl}`);
+  const clientSpec = detectResponsesSpec(requestBody);
+  const isOpenResponsesUpstream = upstreamMode === 'open-responses' || route?.upstreamMode === 'open-responses';
+  const effectiveRequestBody = clientSpec === 'open-responses' && !isOpenResponsesUpstream
+    ? canonicalizeOpenResponsesRequestForOpenAI(requestBody)
+    : requestBody;
+
+  activeLogger.debug(requestId, `Responses API request (stream=${isStreaming}, mode=${upstreamMode}, spec=${clientSpec}, model=${model}): ${targetUrl}`);
 
   // Handle based on upstream mode
   if (upstreamMode === 'openai-completions') {
     // Convert Responses API format to Chat Completions format
-    return handleAsCompletions(request, targetUrl, authHeaders, requestId, model, activeLogger, requestBody, isStreaming, env, route, upstreamMode);
+    const res = await handleAsCompletions(request, targetUrl, authHeaders, requestId, model, activeLogger, effectiveRequestBody, isStreaming, env, route, upstreamMode);
+    return clientSpec === 'open-responses'
+      ? adaptConverterResponseToOpenResponses(res, requestBody, activeLogger, requestId)
+      : res;
   }
 
   if (upstreamMode === 'anthropic-messages') {
-    return handleAsAnthropicMessages(request, targetUrl, authHeaders, requestId, model, activeLogger, requestBody, isStreaming, env, route, upstreamMode);
+    const res = await handleAsAnthropicMessages(request, targetUrl, authHeaders, requestId, model, activeLogger, effectiveRequestBody, isStreaming, env, route, upstreamMode);
+    return clientSpec === 'open-responses'
+      ? adaptConverterResponseToOpenResponses(res, requestBody, activeLogger, requestId)
+      : res;
   }
 
   if (upstreamMode === 'gemini-interactions') {
-    return handleAsGeminiInteractions(request, targetUrl, authHeaders, requestId, model, activeLogger, requestBody, isStreaming, env, route);
+    const res = await handleAsGeminiInteractions(request, targetUrl, authHeaders, requestId, model, activeLogger, effectiveRequestBody, isStreaming, env, route);
+    return clientSpec === 'open-responses'
+      ? adaptConverterResponseToOpenResponses(res, requestBody, activeLogger, requestId)
+      : res;
   }
 
   if (upstreamMode === 'gemini-generatecontent') {
-    return handleAsGemini(request, targetUrl, authHeaders, requestId, model, activeLogger, requestBody, isStreaming, env, route, upstreamMode);
+    const res = await handleAsGemini(request, targetUrl, authHeaders, requestId, model, activeLogger, effectiveRequestBody, isStreaming, env, route, upstreamMode);
+    return clientSpec === 'open-responses'
+      ? adaptConverterResponseToOpenResponses(res, requestBody, activeLogger, requestId)
+      : res;
   }
 
   // Default: Pass through to OpenAI Responses API upstream
-  return handleAsPassthrough(request, targetUrl, authHeaders, requestId, activeLogger, requestBody, isStreaming, env, route);
+  return handleAsPassthrough(
+    request,
+    targetUrl,
+    authHeaders,
+    requestId,
+    activeLogger,
+    effectiveRequestBody,
+    isStreaming,
+    env,
+    route,
+    clientSpec === 'open-responses' && !isOpenResponsesUpstream ? requestBody : undefined,
+  );
+}
+
+/**
+ * Adapt a 200 converter response (JSON or SSE) to Open Responses shape when
+ * the `/v1/responses` request was classified as `open-responses`.
+ */
+async function adaptConverterResponseToOpenResponses(
+  res: Response,
+  originalRequestBody: Record<string, unknown>,
+  logger: Logger,
+  requestId: string,
+): Promise<Response> {
+  if (!res.ok) return res;
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType.includes('text/event-stream') && res.body) {
+    return new Response(
+      res.body.pipeThrough(createOpenResponsesSseTransformStream(originalRequestBody, { fillRequiredFields: true })),
+      { status: res.status, headers: res.headers },
+    );
+  }
+  if (contentType.includes('application/json')) {
+    const text = await res.text();
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const formatted = formatOpenResponsesResource(
+          parsed as Record<string, unknown>,
+          originalRequestBody,
+          { fillRequiredFields: true },
+        );
+        return new Response(JSON.stringify(formatted), { status: res.status, headers: res.headers });
+      }
+    } catch {
+      logger.warn(requestId, '[responses] Open Responses adaptation skipped: converter response was not valid JSON');
+    }
+    return new Response(text, { status: res.status, headers: res.headers });
+  }
+  return res;
 }
 
 /**
@@ -2244,6 +2317,7 @@ async function handleAsPassthrough(
   isStreaming: boolean,
   env?: Env,
   route?: ModelRouteConfig,
+  openResponsesOriginalRequest?: Record<string, unknown>,
 ): Promise<Response> {
   // §5.3 shape 3, the graduate path: this branch never converts, so a body that
   // still carries refs can be sent as a stream — the skeleton plus one blob
@@ -2316,12 +2390,15 @@ async function handleAsPassthrough(
       'x-request-id': requestId,
     };
     logPipelineHeaders(logger, requestId, 'outbound', '/v1/responses', streamOutHeaders);
-    return new Response(
-      response.body!.pipeThrough(
-        observeStream(logger, requestId, 'upstream-response', response.url || targetUrl, 'chunks'),
-      ),
-      { status: 200, headers: streamOutHeaders }
+    let stream = response.body!.pipeThrough(
+      observeStream(logger, requestId, 'upstream-response', response.url || targetUrl, 'chunks'),
     );
+    if (openResponsesOriginalRequest) {
+      stream = stream.pipeThrough(
+        createOpenResponsesSseTransformStream(openResponsesOriginalRequest, { fillRequiredFields: false }),
+      );
+    }
+    return new Response(stream, { status: 200, headers: streamOutHeaders });
   }
 
   // Pure passthrough: outbound body == upstream-response body.
@@ -2330,6 +2407,27 @@ async function handleAsPassthrough(
   if (!response.body) {
     logPipelineHeaders(logger, requestId, 'outbound', '/v1/responses', outHeaders);
     return new Response('', { status: 200, headers: outHeaders });
+  }
+
+  if (openResponsesOriginalRequest) {
+    const text = await withResponseText(response, requestId, logger, targetUrl, (raw) => raw, request.signal);
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const formatted = formatOpenResponsesResource(
+          parsed as Record<string, unknown>,
+          openResponsesOriginalRequest,
+          { fillRequiredFields: false },
+        );
+        logPipelineStage(logger, requestId, 'outbound', '/v1/responses', formatted);
+        logPipelineHeaders(logger, requestId, 'outbound', '/v1/responses', outHeaders);
+        return new Response(JSON.stringify(formatted), { status: 200, headers: outHeaders });
+      }
+    } catch {
+      logger.warn(requestId, '[responses] Open Responses adaptation skipped: upstream response was not valid JSON');
+    }
+    logPipelineHeaders(logger, requestId, 'outbound', '/v1/responses', outHeaders);
+    return new Response(text, { status: 200, headers: outHeaders });
   }
 
   // §5.7: receive the body bounded — above `threshold_bytes` it lives in a
