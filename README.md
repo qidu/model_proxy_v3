@@ -1019,8 +1019,9 @@ npm run server -- --model smart-coder --prompt "Summarize this project"
 npm run server -- --agent-engine freehand --model smart-coder --prompt "Summarize this project"
 ```
 
-Both model/prompt flags are required. `--agent` is optional and does not change the one-shot
-behavior; this mode cannot be combined with `--tui`, `--rpc`, or `--acp`. The default budget is
+`--prompt` requires `--model`; this one-shot mode cannot be combined with `--tui`, `--rpc`, or
+`--acp`. Passing `--model` alone (no `--prompt`) is only valid with `--agent` (or `--acp`): with
+`--agent` it preselects that model and skips the interactive model picker. The default budget is
 50,000,000 tokens / 100 turns for Pi or 20,000,000 tokens / 30 turns for FreeHand. Headless
 mode uses the same tools and safety limits as the selected interactive session below, but
 skips model verification and all interactive pickers.
