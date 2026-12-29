@@ -598,3 +598,160 @@ describe('unknown input item types (spec item 12)', () => {
     assert.match(body.error.message, /computer_call_output/);
   });
 });
+
+describe('custom tool round-trip — completions upstream', () => {
+  it('streams response.custom_tool_call_input.delta/.done and replays custom_tool_call history', async () => {
+    writeConfig('openai-completions');
+    let upstreamBody: Record<string, any> | undefined;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      upstreamBody = JSON.parse(init!.body as string);
+      const chunks = [
+        completionsChunk({ role: 'assistant' }),
+        completionsChunk({
+          tool_calls: [{ index: 0, id: 'call_patch_2', type: 'function', function: { name: 'apply_patch', arguments: '{"in' } }],
+        }),
+        completionsChunk({
+          tool_calls: [{ index: 0, function: { arguments: 'put":"*** Begin' } }],
+        }),
+        completionsChunk({
+          tool_calls: [{ index: 0, function: { arguments: ' Patch\\n+\\"hi\\"\\u00' } }],
+        }),
+        completionsChunk({
+          tool_calls: [{ index: 0, function: { arguments: '21"}' } }],
+        }),
+        completionsChunk({
+          tool_calls: [{ index: 1, id: 'call_fn_2', type: 'function', function: { name: 'ping', arguments: '{"ok":true}' } }],
+        }),
+        completionsChunk({}, 'tool_calls'),
+        'data: [DONE]\n\n',
+      ];
+      return new Response(chunks.join(''), {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    }) as typeof fetch;
+
+    const events = await readSse(await postResponses({
+      model: 'test',
+      stream: true,
+      tools: [
+        {
+          type: 'custom',
+          name: 'apply_patch',
+          description: 'Apply patch',
+          format: { type: 'grammar', syntax: 'lark', definition: 'start: /.+/' },
+        },
+        {
+          type: 'function',
+          name: 'ping',
+          parameters: { type: 'object', properties: { ok: { type: 'boolean' } } },
+        },
+      ],
+      tool_choice: { type: 'custom', name: 'apply_patch' },
+      input: [
+        { type: 'message', role: 'user', content: 'edit file' },
+        { type: 'custom_tool_call', id: 'ct_1', call_id: 'call_patch_1', name: 'apply_patch', input: '*** Begin Patch\n' },
+        { type: 'custom_tool_call_output', call_id: 'call_patch_1', output: 'ok' },
+      ],
+    }));
+
+    // Verify outbound upstream Chat Completions request
+    assert.deepEqual(upstreamBody?.tool_choice, { type: 'function', function: { name: 'apply_patch' } });
+    assert.equal(upstreamBody?.messages?.[1]?.role, 'assistant');
+    assert.deepEqual(upstreamBody?.messages?.[1]?.tool_calls, [{
+      id: 'call_patch_1',
+      type: 'function',
+      function: { name: 'apply_patch', arguments: JSON.stringify({ input: '*** Begin Patch\n' }) },
+    }]);
+    assert.deepEqual(upstreamBody?.messages?.[2], {
+      role: 'tool',
+      tool_call_id: 'call_patch_1',
+      content: 'ok',
+    });
+
+    // Verify SSE event types & unwrapped custom tool payload
+    const addedEvents = events.filter((e) => e.event === 'response.output_item.added');
+    assert.equal(addedEvents.length, 2);
+    assert.deepEqual(addedEvents[0].data?.item, {
+      id: 'call_patch_2',
+      type: 'custom_tool_call',
+      call_id: 'call_patch_2',
+      name: 'apply_patch',
+      input: '',
+    });
+    assert.equal((addedEvents[1].data?.item as Record<string, unknown>).type, 'function_call');
+
+    const customDeltas = events
+      .filter((e) => e.event === 'response.custom_tool_call_input.delta')
+      .map((e) => e.data?.delta as string);
+    assert.ok(customDeltas.length >= 2, 'should stream incremental input deltas');
+    assert.equal(customDeltas.join(''), '*** Begin Patch\n+"hi"!');
+
+    const customDone = events.find((e) => e.event === 'response.custom_tool_call_input.done');
+    assert.deepEqual(customDone?.data, {
+      type: 'response.custom_tool_call_input.done',
+      sequence_number: customDone?.data?.sequence_number,
+      item_id: 'call_patch_2',
+      output_index: 0,
+      input: '*** Begin Patch\n+"hi"!',
+    });
+
+    const completed = events.find((e) => e.event === 'response.completed');
+    const output = (completed?.data?.response as Record<string, unknown>).output as Array<Record<string, unknown>>;
+    assert.deepEqual(output[0], {
+      id: 'call_patch_2',
+      type: 'custom_tool_call',
+      call_id: 'call_patch_2',
+      name: 'apply_patch',
+      input: '*** Begin Patch\n+"hi"!',
+    });
+    assert.equal(output[1].type, 'function_call');
+    assert.equal(output[1].name, 'ping');
+    assert.equal(output[1].arguments, '{"ok":true}');
+  });
+
+  it('handles non-streaming custom_tool_call round-trip and fallback when upstream omits JSON wrapper', async () => {
+    writeConfig('openai-completions');
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      id: 'chatcmpl-custom-1',
+      object: 'chat.completion',
+      created: 1700000000,
+      model: 'm',
+      choices: [{
+        index: 0,
+        message: {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{
+            id: 'call_raw_1',
+            type: 'function',
+            function: { name: 'functions_Z_exec', arguments: 'ls -la' },
+          }],
+        },
+        finish_reason: 'tool_calls',
+      }],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } })) as typeof fetch;
+
+    const response = await postResponses({
+      model: 'test',
+      stream: false,
+      tools: [{
+        type: 'namespace',
+        name: 'functions',
+        description: '',
+        tools: [{ type: 'custom', name: 'exec', description: 'Run shell' }],
+      }],
+      input: 'list files',
+    });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.deepEqual(body.output, [{
+      id: 'call_raw_1',
+      type: 'custom_tool_call',
+      call_id: 'call_raw_1',
+      name: 'exec',
+      input: 'ls -la',
+      namespace: 'functions',
+    }]);
+  });
+});

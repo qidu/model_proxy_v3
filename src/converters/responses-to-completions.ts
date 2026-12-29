@@ -26,6 +26,14 @@ export interface ConversionWarnings {
 export const NAMESPACE_MAP_KEY = '__namespaceMap';
 
 /**
+ * Key used to stash the set of flattened names originally declared with
+ * `type: "custom"` on the returned `OpenAIRequest` as a non-enumerable
+ * property, so response/stream converters can restore `custom_tool_call`
+ * output items and `response.custom_tool_call_input.*` SSE events.
+ */
+export const CUSTOM_TOOLS_KEY = '__customTools';
+
+/**
  * Separator joining namespace-path levels and the leaf tool name in a
  * flattened tool name (`<namespace>_Z_<tool>`, e.g. `outer_Z_nested_Z_deep_fn`).
  * Overridable via the `NAMESPACE_SEPARATOR` env var (read once at module load,
@@ -135,9 +143,33 @@ export function convertResponsesToChatCompletions(
     });
   }
 
-  // Convert input items to messages
+  // Collect any `additional_tools` declarations from input items before
+  // flattening namespaces so both `tools` conversion and input/tool_choice
+  // name resolution share the same `namespaceMap`.
   const input = responsesRequest.input;
-  let additionalTools: Array<Record<string, unknown>> = [];
+  const additionalTools: Array<Record<string, unknown>> = [];
+  if (Array.isArray(input)) {
+    for (const item of input as Array<Record<string, unknown>>) {
+      if (item.type === 'additional_tools' && Array.isArray(item.tools)) {
+        additionalTools.push(...(item.tools as Array<Record<string, unknown>>));
+      }
+    }
+  }
+
+  // Combine top-level `tools` with any `additional_tools` input items (developer-
+  // supplied extra tools for this turn). `namespace` tools group `function`/`custom`
+  // tools under a shared name — flatten them into the same flat list before
+  // conversion (Chat Completions has no namespace concept), renaming leaf tools
+  // to `<namespace>_Z_<tool>` and recording the mapping so input replay and
+  // response conversion stay in sync.
+  const namespaceMap: NamespaceMap = new Map();
+  const customTools: Set<string> = new Set();
+  const allTools = flattenNamespaces([
+    ...(Array.isArray(responsesRequest.tools) ? (responsesRequest.tools as Array<Record<string, unknown>>) : []),
+    ...additionalTools,
+  ], namespaceMap, { value: 0 });
+
+  // Convert input items to messages
   if (input) {
     if (typeof input === 'string') {
       // Simple text input - treat as user message
@@ -148,17 +180,7 @@ export function convertResponsesToChatCompletions(
     } else if (Array.isArray(input)) {
       // Array of input items — use the stateful converter to thread reasoning across turns
       const inputItems = input as Array<Record<string, unknown>>;
-      // `{ type: "additional_tools", role: "developer", tools: [...] }` items declare
-      // extra tools for this turn. Chat Completions has no per-item tool scoping —
-      // only one flat request-level `tools` array — so collect them here and merge
-      // into the top-level `tools` conversion below (same flat→nested handling,
-      // same function-tools-only filter as `responsesRequest.tools`).
-      for (const item of inputItems) {
-        if (item.type === 'additional_tools' && Array.isArray(item.tools)) {
-          additionalTools.push(...(item.tools as Array<Record<string, unknown>>));
-        }
-      }
-      messages.push(...convertInputItemsToMessages(inputItems, warn));
+      messages.push(...convertInputItemsToMessages(inputItems, warn, namespaceMap));
     } else {
       // Object input - treat as user message
       messages.push({
@@ -251,38 +273,29 @@ export function convertResponsesToChatCompletions(
       `[responses->completions] truncation='${truncation}' not forwarded: completions upstreams fail on context overflow instead of truncating`
     );
   }
-  // Combine top-level `tools` with any `additional_tools` input items (developer-
-  // supplied extra tools for this turn — see the `input` loop above). `namespace`
-  // tools group `function`/`custom` tools under a shared name — flatten them into
-  // the same flat list before conversion (Chat Completions has no namespace concept),
-  // renaming leaf tools to `<namespace>_Z_<tool>` and recording the mapping so the
-  // response conversion can restore the original `name`/`namespace` split.
-  const namespaceMap: NamespaceMap = new Map();
-  const allTools = flattenNamespaces([
-    ...(Array.isArray(responsesRequest.tools) ? (responsesRequest.tools as Array<Record<string, unknown>>) : []),
-    ...additionalTools,
-  ], namespaceMap, { value: 0 });
   if (allTools.length > 0) {
     // Responses API function tools use a flat format:
     //   { type: "function", name: "fn", description?: "...", parameters: {...} }
     // Chat Completions uses a nested format:
     //   { type: "function", function: { name: "fn", description?: "...", parameters: {...} } }
-    // `custom` tools (unconstrained-text tools, no `parameters`) are best-effort
-    // converted to function tools with a permissive string-input schema, since
-    // Chat Completions has no equivalent tool type.
+    // `custom` tools (unconstrained-text tools, no `parameters`; `format` is ignored)
+    // are best-effort converted to function tools with a permissive string-input
+    // schema, since Chat Completions has no equivalent tool type.
     // Other non-function Responses API tools (web_search_preview, file_search, mcp, etc.) are dropped.
     const converted = allTools
       .filter(t => t.type === 'function' || t.type === 'custom')
       .map(t => {
         if (t.type === 'custom') {
+          const customName = t.name as string;
+          customTools.add(customName);
           warn?.logger?.warn(
             warn.requestId ?? '',
-            `[responses->completions] best-effort converting custom tool '${t.name as string}' to a function tool (unconstrained-text input has no Chat Completions equivalent)`
+            `[responses->completions] best-effort converting custom tool '${customName}' to a function tool (unconstrained-text input has no Chat Completions equivalent)`
           );
           return {
             type: 'function' as const,
             function: {
-              name: t.name as string,
+              name: customName,
               ...(t.description != null ? { description: t.description as string } : {}),
               parameters: { type: 'object', properties: { input: { type: 'string' } }, required: ['input'] },
             },
@@ -308,12 +321,12 @@ export function convertResponsesToChatCompletions(
   }
   if (responsesRequest.tool_choice !== undefined) {
     const tc = responsesRequest.tool_choice as Record<string, unknown> | string;
-    if (typeof tc === 'object' && tc !== null && tc.type === 'function') {
-      // Responses API: { type: "function", name: "fn" }
+    if (typeof tc === 'object' && tc !== null && (tc.type === 'function' || tc.type === 'custom')) {
+      // Responses API: { type: "function" | "custom", name: "fn", namespace?: "..." }
       // Chat Completions: { type: "function", function: { name: "fn" } }
       completionsRequest.tool_choice = {
         type: 'function',
-        function: { name: tc.name as string },
+        function: { name: resolveFlatToolName(tc.name as string, tc.namespace, namespaceMap) },
       };
     } else if (typeof tc === 'object' && tc !== null && tc.type === 'allowed_tools') {
       // Chat Completions cannot express "any of this subset" — the full tools
@@ -357,6 +370,12 @@ export function convertResponsesToChatCompletions(
     // hooks, and existing tests that assert on the request's own fields.
     Object.defineProperty(completionsRequest, NAMESPACE_MAP_KEY, {
       value: namespaceMap,
+      enumerable: false,
+    });
+  }
+  if (customTools.size > 0) {
+    Object.defineProperty(completionsRequest, CUSTOM_TOOLS_KEY, {
+      value: customTools,
       enumerable: false,
     });
   }
@@ -409,6 +428,37 @@ export function getNamespaceMap(completionsRequest: OpenAIRequest): NamespaceMap
 }
 
 /**
+ * Reads back the set of flattened tool names declared as `type: "custom"` on a
+ * request returned by {@link convertResponsesToChatCompletions}. Used by
+ * response/stream conversion to restore `custom_tool_call` output items.
+ */
+export function getCustomTools(completionsRequest: OpenAIRequest): Set<string> | undefined {
+  return (completionsRequest as unknown as Record<string, unknown>)[CUSTOM_TOOLS_KEY] as Set<string> | undefined;
+}
+
+/**
+ * Resolves a `(name, namespace)` pair from a replayed tool call or `tool_choice`
+ * back to the flattened Chat Completions function name recorded in `namespaceMap`.
+ */
+function resolveFlatToolName(name: string, namespace: unknown, namespaceMap?: NamespaceMap): string {
+  if (typeof namespace !== 'string' || namespace === '') return name;
+  if (namespaceMap) {
+    for (const [flat, original] of namespaceMap) {
+      if (original.name === name && original.namespace === namespace) return flat;
+    }
+  }
+  return `${namespace.replace(/\./g, NAMESPACE_SEPARATOR)}${NAMESPACE_SEPARATOR}${name}`;
+}
+
+function serializeToolCallArguments(item: Record<string, unknown>): string {
+  if (item.type === 'custom_tool_call') {
+    const rawInput = typeof item.input === 'string' ? item.input : String(item.input ?? '');
+    return JSON.stringify({ input: rawInput });
+  }
+  return item.arguments as string;
+}
+
+/**
  * Convert a list of input items to messages, threading reasoning_content from
  * standalone reasoning items through to adjacent assistant/function_call turns.
  *
@@ -421,7 +471,11 @@ export function getNamespaceMap(completionsRequest: OpenAIRequest): NamespaceMap
  * require a tool_use block's tool_result to immediately follow the single
  * message that emitted it.
  */
-export function convertInputItemsToMessages(items: Array<Record<string, unknown>>, warn?: ConversionWarnings): OpenAIMessage[] {
+export function convertInputItemsToMessages(
+  items: Array<Record<string, unknown>>,
+  warn?: ConversionWarnings,
+  namespaceMap?: NamespaceMap,
+): OpenAIMessage[] {
   const allMessages: OpenAIMessage[] = [];
   let pendingReasoningContent: string | null = null;
 
@@ -441,20 +495,21 @@ export function convertInputItemsToMessages(items: Array<Record<string, unknown>
     }
 
     const isAssistantMessage = item.type === 'message' && item.role === 'assistant';
-    if (item.type === 'function_call' || isAssistantMessage) {
+    const isToolCall = item.type === 'function_call' || item.type === 'custom_tool_call';
+    if (isToolCall || isAssistantMessage) {
       const toolCalls: OpenAIToolCall[] = [];
       const textParts: string[] = [];
       let reasoningText = pendingReasoningContent;
       pendingReasoningContent = null;
 
       const consumeTurnItem = (turnItem: Record<string, unknown>): void => {
-        if (turnItem.type === 'function_call') {
+        if (turnItem.type === 'function_call' || turnItem.type === 'custom_tool_call') {
           toolCalls.push({
             id: (turnItem.call_id as string) || (turnItem.id as string),
             type: 'function',
             function: {
-              name: turnItem.name as string,
-              arguments: turnItem.arguments as string,
+              name: resolveFlatToolName(turnItem.name as string, turnItem.namespace, namespaceMap),
+              arguments: serializeToolCallArguments(turnItem),
             },
           });
         } else {
@@ -465,11 +520,16 @@ export function convertInputItemsToMessages(items: Array<Record<string, unknown>
       };
       consumeTurnItem(item);
 
-      // Absorb any further function_call / assistant-message items belonging to
-      // the same turn, skipping over (and consuming) interleaved reasoning items.
+      // Absorb any further function_call / custom_tool_call / assistant-message
+      // items belonging to the same turn, skipping over (and consuming)
+      // interleaved reasoning items.
       while (i + 1 < items.length) {
         const next = items[i + 1];
-        if (next.type === 'function_call' || (next.type === 'message' && next.role === 'assistant')) {
+        if (
+          next.type === 'function_call'
+          || next.type === 'custom_tool_call'
+          || (next.type === 'message' && next.role === 'assistant')
+        ) {
           i++;
           consumeTurnItem(items[i]);
           continue;
@@ -503,7 +563,7 @@ export function convertInputItemsToMessages(items: Array<Record<string, unknown>
       continue;
     }
 
-    const msgs = convertInputItemToMessages(item, pendingReasoningContent, warn);
+    const msgs = convertInputItemToMessages(item, pendingReasoningContent, warn, namespaceMap);
     if (item.type === 'message') {
       pendingReasoningContent = null;
     }
@@ -550,7 +610,12 @@ function extractAssistantMessageParts(item: Record<string, unknown>): { text: st
 /**
  * Convert a single input item to one or more messages
  */
-function convertInputItemToMessages(item: Record<string, unknown>, pendingReasoningContent?: string | null, warn?: ConversionWarnings): OpenAIMessage[] {
+function convertInputItemToMessages(
+  item: Record<string, unknown>,
+  pendingReasoningContent?: string | null,
+  warn?: ConversionWarnings,
+  namespaceMap?: NamespaceMap,
+): OpenAIMessage[] {
   const messages: OpenAIMessage[] = [];
   const role = item.role as string;
   const type = item.type as string;
@@ -599,7 +664,7 @@ function convertInputItemToMessages(item: Record<string, unknown>, pendingReason
         content: convertResponsesContentToCompletions(content),
       });
     }
-  } else if (type === 'function_call') {
+  } else if (type === 'function_call' || type === 'custom_tool_call') {
     // Assistant-side tool call — map to an assistant message with tool_calls.
     // Attach reasoning_content when a preceding reasoning item was collected so
     // thinking-mode upstreams (e.g. DeepSeek) don't reject the multi-turn request.
@@ -610,8 +675,8 @@ function convertInputItemToMessages(item: Record<string, unknown>, pendingReason
         id: item.call_id as string || item.id as string,
         type: 'function',
         function: {
-          name: item.name as string,
-          arguments: item.arguments as string,
+          name: resolveFlatToolName(item.name as string, item.namespace, namespaceMap),
+          arguments: serializeToolCallArguments(item),
         },
       }],
     };
@@ -619,7 +684,7 @@ function convertInputItemToMessages(item: Record<string, unknown>, pendingReason
       (assistantMsg as unknown as Record<string, unknown>).reasoning_content = pendingReasoningContent;
     }
     messages.push(assistantMsg);
-  } else if (type === 'function_call_output') {
+  } else if (type === 'function_call_output' || type === 'custom_tool_call_output') {
     // Tool result — map to a tool message. `output` can be a string or an
     // array of input_text/input_image/input_file parts (same union as
     // message content), so reuse the shared converter instead of assuming string.

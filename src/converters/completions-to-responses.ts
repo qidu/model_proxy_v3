@@ -32,7 +32,7 @@ export interface OpenAIResponsesResponse {
   model: string;
   output: Array<{
     id: string;
-    type: 'message' | 'function_call' | 'function_call_output' | 'web_search_call' | 'code_interpreter_call' | 'computer_call' | 'computer_call_output' | 'file_search_call' | 'reasoning' | 'refusal';
+    type: 'message' | 'function_call' | 'function_call_output' | 'custom_tool_call' | 'custom_tool_call_output' | 'web_search_call' | 'code_interpreter_call' | 'computer_call' | 'computer_call_output' | 'file_search_call' | 'reasoning' | 'refusal';
     status?: 'completed' | 'in_progress' | 'failed' | 'incomplete';
     role?: 'assistant' | 'user' | 'system';
     content?: Array<{
@@ -44,6 +44,7 @@ export interface OpenAIResponsesResponse {
     }>;
     name?: string;
     arguments?: string;
+    input?: string;
     call_id?: string;
     output?: string;
     namespace?: string;
@@ -64,15 +65,297 @@ export interface OpenAIResponsesResponse {
 }
 
 /**
+ * Incrementally extracts the string value of the `"input"` property from a
+ * streamed JSON object (`{"input": "..."}`) produced by a Chat Completions
+ * upstream for a downgraded Responses `custom` tool.
+ *
+ * When the upstream deviates from the `{"input": "<string>"}` wrapper (e.g.
+ * non-string `input`, different key, or raw text), the extractor enters
+ * fallback mode and defers to `unwrapCustomToolInput` at `finalize()`.
+ */
+export interface CustomToolInputExtractor {
+  push(chunk: string): string;
+  finalize(rawArguments: string): { trailingDelta: string; input: string };
+}
+
+function isJsonWhitespace(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n';
+}
+
+function decodeSimpleJsonEscape(ch: string): string {
+  switch (ch) {
+    case '"': return '"';
+    case '\\': return '\\';
+    case '/': return '/';
+    case 'b': return '\b';
+    case 'f': return '\f';
+    case 'n': return '\n';
+    case 'r': return '\r';
+    case 't': return '\t';
+    default: return ch;
+  }
+}
+
+export function createCustomToolInputExtractor(): CustomToolInputExtractor {
+  type State =
+    | 'start'
+    | 'obj_key_or_end'
+    | 'in_key'
+    | 'after_key'
+    | 'before_val'
+    | 'skip_val'
+    | 'in_input_str'
+    | 'done'
+    | 'fallback';
+
+  let state: State = 'start';
+  let currentKey = '';
+  let strEscape = false;
+  let unicodeBuf: string | null = null;
+  let skipDepth = 0;
+  let skipInString = false;
+  let skipEscape = false;
+  let enteredInput = false;
+  let extracted = '';
+  let pendingHighSurrogate = '';
+
+  const emitChar = (ch: string, out: string[]): void => {
+    const code = ch.charCodeAt(0);
+    if (pendingHighSurrogate) {
+      if (code >= 0xdc00 && code <= 0xdfff) {
+        const pair = pendingHighSurrogate + ch;
+        pendingHighSurrogate = '';
+        extracted += pair;
+        out.push(pair);
+        return;
+      }
+      // Previous high surrogate was unpaired — flush it first.
+      extracted += pendingHighSurrogate;
+      out.push(pendingHighSurrogate);
+      pendingHighSurrogate = '';
+    }
+    if (code >= 0xd800 && code <= 0xdbff) {
+      pendingHighSurrogate = ch;
+      return;
+    }
+    extracted += ch;
+    out.push(ch);
+  };
+
+  return {
+    push(chunk: string): string {
+      if (!chunk || state === 'done' || state === 'fallback') return '';
+      const out: string[] = [];
+
+      for (let i = 0; i < chunk.length; i++) {
+        const ch = chunk[i];
+
+        if (state === 'start') {
+          if (isJsonWhitespace(ch)) continue;
+          if (ch === '{') {
+            state = 'obj_key_or_end';
+          } else {
+            state = 'fallback';
+            break;
+          }
+          continue;
+        }
+
+        if (state === 'obj_key_or_end') {
+          if (isJsonWhitespace(ch) || ch === ',') continue;
+          if (ch === '}') {
+            state = 'done';
+            break;
+          }
+          if (ch === '"') {
+            currentKey = '';
+            strEscape = false;
+            unicodeBuf = null;
+            state = 'in_key';
+          } else {
+            state = 'fallback';
+            break;
+          }
+          continue;
+        }
+
+        if (state === 'in_key') {
+          if (unicodeBuf !== null) {
+            unicodeBuf += ch;
+            if (unicodeBuf.length === 4) {
+              const code = Number.parseInt(unicodeBuf, 16);
+              currentKey += Number.isNaN(code) ? `\\u${unicodeBuf}` : String.fromCharCode(code);
+              unicodeBuf = null;
+            }
+            continue;
+          }
+          if (strEscape) {
+            strEscape = false;
+            if (ch === 'u') unicodeBuf = '';
+            else currentKey += decodeSimpleJsonEscape(ch);
+            continue;
+          }
+          if (ch === '\\') {
+            strEscape = true;
+            continue;
+          }
+          if (ch === '"') {
+            state = 'after_key';
+            continue;
+          }
+          currentKey += ch;
+          continue;
+        }
+
+        if (state === 'after_key') {
+          if (isJsonWhitespace(ch)) continue;
+          if (ch === ':') {
+            state = 'before_val';
+          } else {
+            state = 'fallback';
+            break;
+          }
+          continue;
+        }
+
+        if (state === 'before_val') {
+          if (isJsonWhitespace(ch)) continue;
+          if (currentKey === 'input') {
+            if (ch === '"') {
+              enteredInput = true;
+              strEscape = false;
+              unicodeBuf = null;
+              state = 'in_input_str';
+            } else {
+              state = 'fallback';
+              break;
+            }
+          } else {
+            skipDepth = 0;
+            skipInString = false;
+            skipEscape = false;
+            state = 'skip_val';
+            i--; // reprocess first char of the skipped value
+          }
+          continue;
+        }
+
+        if (state === 'skip_val') {
+          if (skipInString) {
+            if (skipEscape) skipEscape = false;
+            else if (ch === '\\') skipEscape = true;
+            else if (ch === '"') skipInString = false;
+            continue;
+          }
+          if (ch === '"') {
+            skipInString = true;
+          } else if (ch === '{' || ch === '[') {
+            skipDepth++;
+          } else if (ch === '}' || ch === ']') {
+            if (skipDepth === 0) {
+              if (ch === '}') {
+                state = 'done';
+                break;
+              }
+              state = 'fallback';
+              break;
+            }
+            skipDepth--;
+          } else if (ch === ',' && skipDepth === 0) {
+            state = 'obj_key_or_end';
+          }
+          continue;
+        }
+
+        if (state === 'in_input_str') {
+          if (unicodeBuf !== null) {
+            unicodeBuf += ch;
+            if (unicodeBuf.length === 4) {
+              const code = Number.parseInt(unicodeBuf, 16);
+              const decoded = Number.isNaN(code) ? `\\u${unicodeBuf}` : String.fromCharCode(code);
+              unicodeBuf = null;
+              emitChar(decoded, out);
+            }
+            continue;
+          }
+          if (strEscape) {
+            strEscape = false;
+            if (ch === 'u') unicodeBuf = '';
+            else emitChar(decodeSimpleJsonEscape(ch), out);
+            continue;
+          }
+          if (ch === '\\') {
+            strEscape = true;
+            continue;
+          }
+          if (ch === '"') {
+            if (pendingHighSurrogate) {
+              extracted += pendingHighSurrogate;
+              out.push(pendingHighSurrogate);
+              pendingHighSurrogate = '';
+            }
+            state = 'done';
+            break;
+          }
+          emitChar(ch, out);
+        }
+      }
+
+      return out.join('');
+    },
+
+    finalize(rawArguments: string): { trailingDelta: string; input: string } {
+      if (enteredInput) {
+        let trailingDelta = '';
+        if (pendingHighSurrogate) {
+          trailingDelta = pendingHighSurrogate;
+          extracted += pendingHighSurrogate;
+          pendingHighSurrogate = '';
+        }
+        return { trailingDelta, input: extracted };
+      }
+      const input = unwrapCustomToolInput(rawArguments);
+      return { trailingDelta: input, input };
+    },
+  };
+}
+
+/**
+ * Unwrap the string `input` from a Chat Completions `function.arguments`
+ * payload generated for a downgraded Responses `custom` tool (`{"input":"..."}`).
+ * Falls back to partial JSON-string extraction (for truncated streams) or the
+ * raw arguments string so data is never silently lost.
+ */
+export function unwrapCustomToolInput(rawArguments: string): string {
+  if (!rawArguments) return '';
+  try {
+    const parsed = JSON.parse(rawArguments) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && 'input' in parsed) {
+      const value = (parsed as Record<string, unknown>).input;
+      if (typeof value === 'string') return value;
+      if (value == null) return '';
+      return JSON.stringify(value);
+    }
+  } catch {
+    // Truncated JSON (e.g. finish_reason: "length"): recover decoded prefix if present.
+    const extractor = createCustomToolInputExtractor();
+    const partial = extractor.push(rawArguments);
+    if (partial) return partial;
+  }
+  return rawArguments;
+}
+
+/**
  * Convert Chat Completions response to Responses API format
  */
 export function convertCompletionsToResponses(
   completionsResponse: OpenAIResponse,
   model: string,
   namespaceMap?: NamespaceMap,
-  options?: { allowedTools?: Set<string> | null; logger?: Logger; requestId?: string }
+  options?: { allowedTools?: Set<string> | null; customTools?: Set<string>; logger?: Logger; requestId?: string }
 ): OpenAIResponsesResponse {
   const allowedTools = options?.allowedTools;
+  const customTools = options?.customTools;
   const responseId = `resp_${completionsResponse.id || generateResponseId()}`;
   const created_at = completionsResponse.created || Math.floor(Date.now() / 1000);
 
@@ -209,15 +492,27 @@ export function convertCompletionsToResponses(
           suppressedCalls++;
           continue;
         }
-        outputItems.push({
-          id: toolCall.id || `tool_${Date.now()}`,
-          type: 'function_call',
-          status: 'completed',
-          name: entry ? entry.name : flatName,
-          arguments: toolCall.function?.arguments || '',
-          call_id: toolCall.id,
-          ...(entry?.namespace ? { namespace: entry.namespace } : {}),
-        });
+        const callId = toolCall.id || `tool_${Date.now()}`;
+        if (customTools?.has(flatName)) {
+          outputItems.push({
+            id: callId,
+            type: 'custom_tool_call',
+            call_id: callId,
+            name: entry ? entry.name : flatName,
+            input: unwrapCustomToolInput(toolCall.function?.arguments || ''),
+            ...(entry?.namespace ? { namespace: entry.namespace } : {}),
+          });
+        } else {
+          outputItems.push({
+            id: callId,
+            type: 'function_call',
+            status: 'completed',
+            name: entry ? entry.name : flatName,
+            arguments: toolCall.function?.arguments || '',
+            call_id: toolCall.id,
+            ...(entry?.namespace ? { namespace: entry.namespace } : {}),
+          });
+        }
       }
       if (suppressedCalls > 0) {
         options?.logger?.warn(options?.requestId ?? '', `[responses] suppressed ${suppressedCalls} tool call(s) outside allowed_tools`);
@@ -293,9 +588,10 @@ export interface CompactedResponse {
 export function convertCompletionsToCompactedResponse(
   completionsResponse: OpenAIResponse,
   model: string,
-  namespaceMap?: NamespaceMap
+  namespaceMap?: NamespaceMap,
+  customTools?: Set<string>,
 ): CompactedResponse {
-  const base = convertCompletionsToResponses(completionsResponse, model, namespaceMap);
+  const base = convertCompletionsToResponses(completionsResponse, model, namespaceMap, { customTools });
   return {
     id: base.id,
     object: 'response.compaction',

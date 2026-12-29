@@ -1,9 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { convertCompletionsToResponses, convertCompletionsToCompactedResponse } from '../../src/converters/completions-to-responses.js';
 import {
-  convertResponsesToChatCompletions, convertInputItemsToMessages, getNamespaceMap, extractAllowedTools,
+  convertCompletionsToResponses, convertCompletionsToCompactedResponse,
+  unwrapCustomToolInput, createCustomToolInputExtractor,
+} from '../../src/converters/completions-to-responses.js';
+import {
+  convertResponsesToChatCompletions, convertInputItemsToMessages, getNamespaceMap, getCustomTools, extractAllowedTools,
   convertResponsesToChatCompletionsAnswer, responsesUsageToChatCompletions,
   createResponsesChatStreamState, responsesStreamEventToChatChunks,
 } from '../../src/converters/responses-to-completions.js';
@@ -520,6 +523,197 @@ describe('convertResponsesToChatCompletions', () => {
     assert.equal(warnings.length, 1);
     assert.match(warnings[0], /best-effort converting custom tool 'functions_Z_exec'/);
     assert.deepEqual(getNamespaceMap(out)?.get('functions_Z_exec'), { name: 'exec', namespace: 'functions' });
+    assert.equal(getCustomTools(out)?.has('functions_Z_exec'), true);
+    assert.equal(JSON.stringify(out).includes('__customTools'), false);
+  });
+
+  it('ignores format: { type: "grammar" } on custom tools and maps tool_choice type "custom"', () => {
+    const out = convertResponsesToChatCompletions(
+      {
+        input: 'apply a patch',
+        tools: [
+          {
+            type: 'custom',
+            name: 'apply_patch',
+            description: 'Apply a unified diff',
+            format: { type: 'grammar', syntax: 'lark', definition: 'start: /.+/' },
+          },
+          {
+            type: 'namespace',
+            name: 'functions',
+            description: '',
+            tools: [
+              {
+                type: 'custom',
+                name: 'exec',
+                description: 'Run shell',
+                format: { type: 'grammar', syntax: 'regex', definition: '^[a-z]+$' },
+              },
+            ],
+          },
+        ],
+        tool_choice: { type: 'custom', name: 'exec', namespace: 'functions' },
+      },
+      'model',
+    );
+
+    assert.equal(out.tools!.length, 2);
+    assert.deepEqual(out.tools![0], {
+      type: 'function',
+      function: {
+        name: 'apply_patch',
+        description: 'Apply a unified diff',
+        parameters: { type: 'object', properties: { input: { type: 'string' } }, required: ['input'] },
+      },
+    });
+    assert.equal((out.tools![0] as any).format, undefined);
+    assert.deepEqual(out.tool_choice, {
+      type: 'function',
+      function: { name: 'functions_Z_exec' },
+    });
+    assert.deepEqual([...(getCustomTools(out) ?? [])], ['apply_patch', 'functions_Z_exec']);
+  });
+
+  it('converts replayed custom_tool_call and custom_tool_call_output items (including reasoning & namespaces)', () => {
+    const out = convertResponsesToChatCompletions(
+      {
+        tools: [
+          {
+            type: 'namespace',
+            name: 'functions',
+            description: '',
+            tools: [{ type: 'custom', name: 'exec', description: 'Run a command' }],
+          },
+          { type: 'function', name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
+        ],
+        input: [
+          { type: 'message', role: 'user', content: 'check files' },
+          { type: 'reasoning', content: [{ type: 'reasoning_text', text: 'Need to run ls and read README' }] },
+          { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Running tools.' }] },
+          { type: 'custom_tool_call', id: 'ct_1', call_id: 'call_custom_1', name: 'exec', namespace: 'functions', input: 'ls -la\npwd' },
+          { type: 'function_call', id: 'fc_1', call_id: 'call_fn_1', name: 'read_file', arguments: '{"path":"README.md"}' },
+          { type: 'custom_tool_call_output', call_id: 'call_custom_1', output: 'file1\nfile2' },
+          {
+            type: 'custom_tool_call_output',
+            call_id: 'call_fn_1',
+            output: [{ type: 'input_text', text: 'readme text' }],
+          },
+        ],
+      },
+      'model',
+    );
+
+    assert.equal(out.messages.length, 4);
+    assert.deepEqual(out.messages[0], { role: 'user', content: 'check files' });
+
+    const assistant = out.messages[1] as any;
+    assert.equal(assistant.role, 'assistant');
+    assert.equal(assistant.content, 'Running tools.');
+    assert.equal(assistant.reasoning_content, 'Need to run ls and read README');
+    assert.deepEqual(assistant.tool_calls, [
+      {
+        id: 'call_custom_1',
+        type: 'function',
+        function: {
+          name: 'functions_Z_exec',
+          arguments: JSON.stringify({ input: 'ls -la\npwd' }),
+        },
+      },
+      {
+        id: 'call_fn_1',
+        type: 'function',
+        function: {
+          name: 'read_file',
+          arguments: '{"path":"README.md"}',
+        },
+      },
+    ]);
+
+    assert.deepEqual(out.messages[2], {
+      role: 'tool',
+      tool_call_id: 'call_custom_1',
+      content: 'file1\nfile2',
+    });
+    assert.deepEqual(out.messages[3], {
+      role: 'tool',
+      tool_call_id: 'call_fn_1',
+      content: 'readme text',
+    });
+  });
+
+  it('restores custom_tool_call items in convertCompletionsToResponses while keeping function_call items', () => {
+    const req = convertResponsesToChatCompletions(
+      {
+        input: 'do both',
+        tools: [
+          {
+            type: 'namespace',
+            name: 'functions',
+            description: '',
+            tools: [{ type: 'custom', name: 'exec', description: 'Run a command' }],
+          },
+          { type: 'function', name: 'ping', parameters: { type: 'object', properties: {} } },
+        ],
+      },
+      'model',
+    );
+
+    const completion = baseCompletion({
+      choices: [{
+        index: 0,
+        message: {
+          role: 'assistant',
+          content: null,
+          tool_calls: [
+            { id: 'call_c1', type: 'function', function: { name: 'functions_Z_exec', arguments: '{"input":"echo \\"hi\\"\\n"}' } },
+            { id: 'call_f1', type: 'function', function: { name: 'ping', arguments: '{}' } },
+          ],
+        },
+        finish_reason: 'tool_calls',
+      }],
+    });
+
+    const resp = convertCompletionsToResponses(completion, 'model', getNamespaceMap(req), {
+      customTools: getCustomTools(req),
+    });
+
+    assert.equal(resp.output.length, 2);
+    assert.deepEqual(resp.output[0], {
+      id: 'call_c1',
+      type: 'custom_tool_call',
+      call_id: 'call_c1',
+      name: 'exec',
+      input: 'echo "hi"\n',
+      namespace: 'functions',
+    });
+    assert.equal(resp.output[1].type, 'function_call');
+    assert.equal(resp.output[1].name, 'ping');
+    assert.equal(resp.output[1].arguments, '{}');
+  });
+
+  it('unwraps custom tool input across streaming chunks, escapes, surrogates, and fallbacks', () => {
+    // Escapes + surrogate pair split across chunk boundaries
+    const extractor = createCustomToolInputExtractor();
+    const chunks = ['{"meta":{"k":"v"},"in', 'put":"line1\\', 'n\\"q\\"\\u00', '21\\uD83D', '\\uDE00"}'];
+    const deltas = chunks.map(c => extractor.push(c)).filter(Boolean);
+    const final = extractor.finalize(chunks.join(''));
+    assert.equal(final.trailingDelta, '');
+    assert.equal(final.input, 'line1\n"q"!\uD83D\uDE00');
+    assert.equal(deltas.join(''), final.input);
+
+    // Non-string input falls back on finalize
+    const fallbackExt = createCustomToolInputExtractor();
+    assert.equal(fallbackExt.push('{"input": 42}'), '');
+    assert.deepEqual(fallbackExt.finalize('{"input": 42}'), { trailingDelta: '42', input: '42' });
+
+    // Raw non-JSON text falls back on finalize
+    const rawExt = createCustomToolInputExtractor();
+    assert.equal(rawExt.push('ls -la'), '');
+    assert.deepEqual(rawExt.finalize('ls -la'), { trailingDelta: 'ls -la', input: 'ls -la' });
+
+    // Truncated JSON recovers already-decoded prefix
+    assert.equal(unwrapCustomToolInput('{"input":"hello\\nwor'), 'hello\nwor');
+    assert.equal(unwrapCustomToolInput('{"input":""}'), '');
   });
 
   it('maps tool_choice { type: "function", name: "fn" } to nested format', () => {

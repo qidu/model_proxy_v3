@@ -15,8 +15,8 @@ import { normalizeOpenAIAuthHeaders, ensureStructuredOutputsBetaHeader, ensureMc
 import { runHook, applyAfterUpstream, type HookContext } from '../utils/request-transform.js';
 import type { ModelRouteConfig } from '../utils/config-loader.js';
 import { createUpstreamAbortSignal, getUpstreamBodyTimeoutMs } from '../utils/fetch-timeout.js';
-import { convertResponsesToChatCompletions, getNamespaceMap, extractAllowedTools, NamespaceMap } from '../converters/responses-to-completions.js';
-import { convertCompletionsToResponses, convertCompletionsToCompactedResponse } from '../converters/completions-to-responses.js';
+import { convertResponsesToChatCompletions, getNamespaceMap, getCustomTools, extractAllowedTools, NamespaceMap } from '../converters/responses-to-completions.js';
+import { convertCompletionsToResponses, convertCompletionsToCompactedResponse, createCustomToolInputExtractor, type CustomToolInputExtractor } from '../converters/completions-to-responses.js';
 import { responsesToInteractionsBody } from '../converters/responses-to-interactions-request.js';
 import {
   convertInteractionToChatCompletion,
@@ -1144,6 +1144,7 @@ async function handleAsCompletions(
   // Convert Responses API request to Chat Completions format
   const completionsRequest = convertResponsesToChatCompletions(effectiveBody, model, { logger, requestId });
   const namespaceMap = getNamespaceMap(completionsRequest);
+  const customTools = getCustomTools(completionsRequest);
   // allowed_tools is a hard constraint (spec): completions upstreams cannot
   // express it, so it is enforced here on the response side.
   const allowedTools = extractAllowedTools(effectiveBody);
@@ -1226,7 +1227,7 @@ async function handleAsCompletions(
           logger.debug(requestId, `[conversation] saved responseId=${responseId} (${mergedInput.length} input + ${outputItems.length} output items)`);
         }
       : undefined;
-    return streamCompletionsAsResponses(response, model, requestId, logger, onComplete, conversationId, namespaceMap, allowedTools);
+    return streamCompletionsAsResponses(response, model, requestId, logger, onComplete, conversationId, namespaceMap, allowedTools, customTools);
   }
 
   // Convert Chat Completions response back to Responses API format.
@@ -1237,7 +1238,7 @@ async function handleAsCompletions(
   const completionsResponse = await receiveJsonResponse<OpenAIResponse>(
     response, requestId, logger, targetUrl, request.signal,
   );
-  const responsesResponse = convertCompletionsToResponses(completionsResponse, model, namespaceMap, { allowedTools, logger, requestId });
+  const responsesResponse = convertCompletionsToResponses(completionsResponse, model, namespaceMap, { allowedTools, customTools, logger, requestId });
   if (conversationId) {
     (responsesResponse as unknown as Record<string, unknown>).conversation = conversationId;
   }
@@ -1280,7 +1281,8 @@ function streamCompletionsAsResponses(
   onComplete?: (responseId: string, outputItems: unknown[], completedResponse?: Record<string, unknown>) => void,
   conversationId?: string,
   namespaceMap?: NamespaceMap,
-  allowedTools?: Set<string> | null
+  allowedTools?: Set<string> | null,
+  customTools?: Set<string>,
 ): Response {
   // Given a possibly-flattened tool name, restores the original `name`/`namespace`
   // split recorded by convertResponsesToChatCompletions, if it was a namespaced tool.
@@ -1313,8 +1315,14 @@ function streamCompletionsAsResponses(
   const decoder = new TextDecoder();
 
   // Accumulated state for tool calls streamed as indexed fragments.
-  // Map from tool-call index -> { id, name, arguments }
-  type ToolCallAccum = { id: string; name: string; arguments: string };
+  // Map from tool-call index -> { id, name, arguments, isCustom, customExtractor? }
+  type ToolCallAccum = {
+    id: string;
+    name: string;
+    arguments: string;
+    isCustom: boolean;
+    customExtractor?: CustomToolInputExtractor;
+  };
 
   async function pump() {
     try {
@@ -1532,34 +1540,58 @@ function streamCompletionsAsResponses(
                 // First chunk for this tool call index
                 const tcId = tc.id ?? `call_${Date.now()}_${idx}`;
                 const initialArgs = tc.function?.arguments ?? '';
-                toolCalls.set(idx, { id: tcId, name: tc.function?.name ?? '', arguments: initialArgs });
+                const isCustom = customTools?.has(firstName) === true;
+                const customExtractor = isCustom ? createCustomToolInputExtractor() : undefined;
+                toolCalls.set(idx, { id: tcId, name: firstName, arguments: initialArgs, isCustom, customExtractor });
                 const outputIndex = nextOutputIndex++;
                 toolCallOutputIndex.set(idx, outputIndex);
-                // Emit output_item.added for this function_call
-                const { name: addedName, namespace: addedNamespace } = splitNamespace(tc.function?.name ?? '');
+                // Emit output_item.added for this tool call
+                const { name: addedName, namespace: addedNamespace } = splitNamespace(firstName);
                 await writer.write(encoder.encode(sseEvent('response.output_item.added', {
                   type: 'response.output_item.added',
                   sequence_number: nextSeq(),
                   output_index: outputIndex,
-                  item: {
-                    id: tcId,
-                    type: 'function_call',
-                    status: 'in_progress',
-                    name: addedName,
-                    arguments: '',
-                    call_id: tcId,
-                    ...(addedNamespace ? { namespace: addedNamespace } : {}),
-                  },
+                  item: isCustom
+                    ? {
+                        id: tcId,
+                        type: 'custom_tool_call',
+                        call_id: tcId,
+                        name: addedName,
+                        input: '',
+                        ...(addedNamespace ? { namespace: addedNamespace } : {}),
+                      }
+                    : {
+                        id: tcId,
+                        type: 'function_call',
+                        status: 'in_progress',
+                        name: addedName,
+                        arguments: '',
+                        call_id: tcId,
+                        ...(addedNamespace ? { namespace: addedNamespace } : {}),
+                      },
                 })));
                 // If the first chunk already carries argument data, emit it as a delta now
                 if (initialArgs) {
-                  await writer.write(encoder.encode(sseEvent('response.function_call_arguments.delta', {
-                    type: 'response.function_call_arguments.delta',
-                    sequence_number: nextSeq(),
-                    item_id: tcId,
-                    output_index: outputIndex,
-                    delta: initialArgs,
-                  })));
+                  if (isCustom && customExtractor) {
+                    const inputDelta = customExtractor.push(initialArgs);
+                    if (inputDelta) {
+                      await writer.write(encoder.encode(sseEvent('response.custom_tool_call_input.delta', {
+                        type: 'response.custom_tool_call_input.delta',
+                        sequence_number: nextSeq(),
+                        item_id: tcId,
+                        output_index: outputIndex,
+                        delta: inputDelta,
+                      })));
+                    }
+                  } else {
+                    await writer.write(encoder.encode(sseEvent('response.function_call_arguments.delta', {
+                      type: 'response.function_call_arguments.delta',
+                      sequence_number: nextSeq(),
+                      item_id: tcId,
+                      output_index: outputIndex,
+                      delta: initialArgs,
+                    })));
+                  }
                 }
               } else {
                 const accum = toolCalls.get(idx)!;
@@ -1567,14 +1599,27 @@ function streamCompletionsAsResponses(
                 if (tc.function?.arguments) {
                   accum.arguments += tc.function.arguments;
                   const outputIndex = toolCallOutputIndex.get(idx)!;
-                  // Emit arguments delta
-                  await writer.write(encoder.encode(sseEvent('response.function_call_arguments.delta', {
-                    type: 'response.function_call_arguments.delta',
-                    sequence_number: nextSeq(),
-                    item_id: accum.id,
-                    output_index: outputIndex,
-                    delta: tc.function.arguments,
-                  })));
+                  if (accum.isCustom && accum.customExtractor) {
+                    const inputDelta = accum.customExtractor.push(tc.function.arguments);
+                    if (inputDelta) {
+                      await writer.write(encoder.encode(sseEvent('response.custom_tool_call_input.delta', {
+                        type: 'response.custom_tool_call_input.delta',
+                        sequence_number: nextSeq(),
+                        item_id: accum.id,
+                        output_index: outputIndex,
+                        delta: inputDelta,
+                      })));
+                    }
+                  } else {
+                    // Emit arguments delta
+                    await writer.write(encoder.encode(sseEvent('response.function_call_arguments.delta', {
+                      type: 'response.function_call_arguments.delta',
+                      sequence_number: nextSeq(),
+                      item_id: accum.id,
+                      output_index: outputIndex,
+                      delta: tc.function.arguments,
+                    })));
+                  }
                 }
               }
             }
@@ -1640,23 +1685,53 @@ function streamCompletionsAsResponses(
       }
 
       // --- close each tool call item ---
-      const completedToolCalls: Array<{ id: string; type: string; status: string; name: string; arguments: string; call_id: string; namespace?: string }> = [];
+      const completedToolCalls: Array<Record<string, unknown> & { id: string }> = [];
       const completedToolCallIndices: number[] = []; // output_index per entry, for ordered assembly below
       for (const [idx, accum] of toolCalls) {
         const outputIndex = toolCallOutputIndex.get(idx)!;
-        await writer.write(encoder.encode(sseEvent('response.function_call_arguments.done', {
-          type: 'response.function_call_arguments.done',
-          sequence_number: nextSeq(),
-          item_id: accum.id,
-          output_index: outputIndex,
-          arguments: accum.arguments,
-        })));
         const { name: doneName, namespace: doneNamespace } = splitNamespace(accum.name);
-        await writer.write(encoder.encode(sseEvent('response.output_item.done', {
-          type: 'response.output_item.done',
-          sequence_number: nextSeq(),
-          output_index: outputIndex,
-          item: {
+        if (accum.isCustom && accum.customExtractor) {
+          const { trailingDelta, input } = accum.customExtractor.finalize(accum.arguments);
+          if (trailingDelta) {
+            await writer.write(encoder.encode(sseEvent('response.custom_tool_call_input.delta', {
+              type: 'response.custom_tool_call_input.delta',
+              sequence_number: nextSeq(),
+              item_id: accum.id,
+              output_index: outputIndex,
+              delta: trailingDelta,
+            })));
+          }
+          await writer.write(encoder.encode(sseEvent('response.custom_tool_call_input.done', {
+            type: 'response.custom_tool_call_input.done',
+            sequence_number: nextSeq(),
+            item_id: accum.id,
+            output_index: outputIndex,
+            input,
+          })));
+          const doneItem = {
+            id: accum.id,
+            type: 'custom_tool_call',
+            call_id: accum.id,
+            name: doneName,
+            input,
+            ...(doneNamespace ? { namespace: doneNamespace } : {}),
+          };
+          await writer.write(encoder.encode(sseEvent('response.output_item.done', {
+            type: 'response.output_item.done',
+            sequence_number: nextSeq(),
+            output_index: outputIndex,
+            item: doneItem,
+          })));
+          completedToolCalls.push(doneItem);
+        } else {
+          await writer.write(encoder.encode(sseEvent('response.function_call_arguments.done', {
+            type: 'response.function_call_arguments.done',
+            sequence_number: nextSeq(),
+            item_id: accum.id,
+            output_index: outputIndex,
+            arguments: accum.arguments,
+          })));
+          const doneItem = {
             id: accum.id,
             type: 'function_call',
             status: 'completed',
@@ -1664,13 +1739,15 @@ function streamCompletionsAsResponses(
             arguments: accum.arguments,
             call_id: accum.id,
             ...(doneNamespace ? { namespace: doneNamespace } : {}),
-          },
-        })));
-        completedToolCalls.push({
-          id: accum.id, type: 'function_call', status: 'completed', name: doneName,
-          arguments: accum.arguments, call_id: accum.id,
-          ...(doneNamespace ? { namespace: doneNamespace } : {}),
-        });
+          };
+          await writer.write(encoder.encode(sseEvent('response.output_item.done', {
+            type: 'response.output_item.done',
+            sequence_number: nextSeq(),
+            output_index: outputIndex,
+            item: doneItem,
+          })));
+          completedToolCalls.push(doneItem);
+        }
         completedToolCallIndices.push(outputIndex);
       }
 
@@ -2037,6 +2114,7 @@ export async function handleResponsesCompactRequest(
     // Convert to chat completions, call upstream, wrap as CompactedResponse
     const convertedRequest = convertResponsesToChatCompletions(requestBody, model, { logger: activeLogger, requestId });
     const namespaceMap = getNamespaceMap(convertedRequest);
+    const customTools = getCustomTools(convertedRequest);
     let completionsRequest: Record<string, unknown> = convertedRequest as unknown as Record<string, unknown>;
 
     activeLogger.debug(requestId, `Compact -> completions: ${JSON.stringify(completionsRequest).substring(0, 500)}`);
@@ -2082,7 +2160,7 @@ export async function handleResponsesCompactRequest(
     const completionsResponse = await receiveJsonResponse<OpenAIResponse>(
       compactCompletionsResponse, requestId, activeLogger, targetUrl, request.signal,
     );
-    const compactedResponse = convertCompletionsToCompactedResponse(completionsResponse, model, namespaceMap);
+    const compactedResponse = convertCompletionsToCompactedResponse(completionsResponse, model, namespaceMap, customTools);
 
     const outHeaders = { ...pickUpstreamAccelHeaders(compactCompletionsResponse), 'Content-Type': 'application/json', 'x-request-id': requestId };
     logPipelineHeaders(activeLogger, requestId, 'outbound', '/v1/responses/compact', outHeaders);

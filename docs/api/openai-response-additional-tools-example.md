@@ -85,8 +85,15 @@ information to reverse the mapping. Flattened names longer than 64 chars (the
 shortened to a readable truncated head plus a per-request counter (e.g.
 `<head>_1`). `custom` tools are best-effort converted
 to `function` tools with a permissive `{ input: string }` parameter schema
-(logged as a warning), since Chat Completions has no namespace or
-unconstrained-text tool concept.
+(logged as a warning; any `format` field such as `format: { type: "grammar" }` is
+ignored), since Chat Completions has no namespace or unconstrained-text tool
+concept. Declared custom tool names are recorded in a non-enumerable
+`__customTools` set (read via `getCustomTools(request)`): on the request side,
+replayed `custom_tool_call` / `custom_tool_call_output` items and
+`tool_choice: { type: "custom", name }` are converted symmetrically; on the
+response side, `convertCompletionsToResponses` and `streamCompletionsAsResponses`
+unwrap `{"input":"..."}` back into `custom_tool_call` output items and
+`response.custom_tool_call_input.delta` / `.done` SSE events.
 
 The flattening pass also records a `Map<flatName, { name, namespace? }>` (the
 `namespace` path joined with `.`, e.g. `outer_Z_nested_Z_deep_fn` →
