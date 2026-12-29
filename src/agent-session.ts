@@ -3,9 +3,10 @@
  * provider. AGENT=true starts the interactive flow; --model/--prompt runs one task
  * without a TUI and exits. --agent-engine selects Pi (default) or FreeHand.
  *
- * Interactive flow: pick working directory -> pick model -> verify with a short prompt
- * -> set a budget (tokens or turns) -> state the task -> run -> summarize file changes
- * -> prompt for a follow-up task (same agent/budget) until blank/budget hit.
+ * Interactive flow: pick working directory -> pick endpoint schema -> pick model
+ * -> verify with a short prompt -> set a budget (tokens or turns) -> state the task
+ * -> run -> summarize file changes -> prompt for a follow-up task (same agent/budget)
+ * until blank/budget hit.
  */
 import { randomUUID } from 'crypto';
 import { access, constants as fsConstants, mkdir, readFile, readdir, stat } from 'fs/promises';
@@ -65,6 +66,8 @@ export interface AgentSessionSource {
   port: number;
   model?: string;
   prompt?: string;
+  /** Interactive `--agent` preselect: skip the model picker and verify this alias first. */
+  defaultModel?: string;
   engine?: AgentEngineKind;
   endpoint?: AgentEndpointApi;
 }
@@ -1898,14 +1901,37 @@ async function runAgentSession(source: AgentSessionSource, probeAbort: AbortCont
   // the two can't drift.
   const VERIFY_PROMPT = 'Reply "ok". Do not use tools.';
 
+  // -- Endpoint schema (API type) picker --
+  // Chosen before the model so verification exercises the schema the task will
+  // actually use. Skipped when --endpoint was explicitly specified on the CLI,
+  // in headless mode, or under FreeHand (which only speaks openai-completions).
+  let selectedApi: ProxyApiType = defaultApi;
+  const apiChoice = source.endpoint !== undefined || headless || engineKind === 'freehand'
+    ? null
+    : await pickFromList(
+        '\nSelect endpoint schema (default: Anthropic Messages):',
+        [...AGENT_ENDPOINT_CHOICES],
+      ) as ProxyApiType | null;
+  if (apiChoice) {
+    selectedApi = apiChoice;
+  }
+  if (!headless) console.log(dim(`[proxy] using endpoint schema: ${selectedApi}`));
+
   let selectedAlias: string | null = null;
   let agent: SessionEngine | null = null;
 
+  // `--model` without `--prompt` in interactive `--agent` mode pre-answers the
+  // model picker: the first attempt runs the given model directly (verified like
+  // any picker choice), and only a failed verification falls back to the
+  // interactive picker on the next iteration.
+  let preselectedModel: string | undefined = headless ? undefined : source.defaultModel;
+
   while (!selectedAlias) {
-    const choice = headless ? source.model! : await pickFromList(
+    const choice = headless ? source.model! : (preselectedModel ?? await pickFromList(
       '\nSelect a model (Esc to cancel):',
       buildModelPickerItems(aliases, config),
-    );
+    ));
+    preselectedModel = undefined;
     if (!choice) {
       console.log(dim('No model selected — exiting agent session.\nbye!'));
       return;
@@ -1916,7 +1942,7 @@ async function runAgentSession(source: AgentSessionSource, probeAbort: AbortCont
       continue;
     }
     activeAlias = choice;
-    const candidate = await buildSessionEngine(choice, defaultApi);
+    const candidate = await buildSessionEngine(choice, selectedApi);
 
     if (headless) {
       selectedAlias = choice;
@@ -1981,21 +2007,6 @@ async function runAgentSession(source: AgentSessionSource, probeAbort: AbortCont
   }
 
   if (!agent) return; // unreachable, satisfies TS narrowing
-
-  // -- Endpoint schema (API type) picker --
-  // Skipped when --endpoint was explicitly specified on the CLI, in headless mode,
-  // or under FreeHand (which only speaks openai-completions).
-  let selectedApi: ProxyApiType = defaultApi;
-  const apiChoice = source.endpoint !== undefined || headless || engineKind === 'freehand'
-    ? null
-    : await pickFromList(
-        `\nSelect endpoint schema for ${selectedAlias} (default: Anthropic Messages):`,
-        [...AGENT_ENDPOINT_CHOICES],
-      ) as ProxyApiType | null;
-  if (apiChoice) {
-    selectedApi = apiChoice;
-  }
-  if (!headless) console.log(dim(`[proxy] using endpoint schema: ${selectedApi}`));
 
   // Create a clean engine after verification, retaining the same session ID.
   agent = await buildSessionEngine(selectedAlias, selectedApi);

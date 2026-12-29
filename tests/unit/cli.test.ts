@@ -212,9 +212,12 @@ describe('extractHeadlessAgentArgs', () => {
     assert.match(extractHeadlessAgentArgs(['--model', '--prompt', 'task']).error!, /requires a non-empty string value/);
   });
 
-  it('requires both flags and rejects duplicates', () => {
-    assert.match(extractHeadlessAgentArgs(['--model', 'smart']).error!, /must be used together/);
-    assert.match(extractHeadlessAgentArgs(['--prompt', 'task']).error!, /must be used together/);
+  it('requires --model when --prompt is given, treats --model alone as a preselected default, and rejects duplicates', () => {
+    const modelOnly = extractHeadlessAgentArgs(['--model', 'smart']);
+    assert.equal(modelOnly.error, undefined);
+    assert.equal(modelOnly.options, undefined);
+    assert.equal(modelOnly.defaultModel, 'smart');
+    assert.match(extractHeadlessAgentArgs(['--prompt', 'task']).error!, /--prompt requires --model/);
     assert.match(
       extractHeadlessAgentArgs(['--model', 'one', '--model', 'two', '--prompt', 'task']).error!,
       /may only be given once/,
@@ -509,9 +512,12 @@ describe('extractHeadlessAgentArgs with --acp', () => {
     assert.match(parsed.error ?? '', /--prompt cannot be combined with --acp/);
   });
 
-  it('still requires --model and --prompt together outside --acp', () => {
+  it('treats --model without --prompt as a preselected default outside --acp', () => {
     const parsed = extractHeadlessAgentArgs(['--model', 'sonnet']);
-    assert.match(parsed.error ?? '', /--model and --prompt must be used together/);
+    assert.equal(parsed.error, undefined);
+    assert.equal(parsed.options, undefined);
+    assert.equal(parsed.defaultModel, 'sonnet');
+    assert.equal(extractHeadlessAgentArgs(['--prompt', 'task']).error, '--prompt requires --model');
   });
 
   it('parses --endpoint short aliases and canonical API names for --acp, --agent, and headless mode', () => {

@@ -64,6 +64,8 @@ Modes:
                                and takes precedence over --tui.
   --model <id> --prompt <text> Run one agent task in the current directory without
                                a TUI, print the assistant reply, and exit.
+  --agent --model <id>         Preselect the model for the interactive --agent TUI
+                               (skips the model picker).
   --agent-engine <pi|freehand>  Select the agent implementation (default: pi;
                                same as AGENT_ENGINE). FreeHand uses OpenAI Completions.
   --endpoint <schema>          Set the proxy endpoint schema for --acp, --agent, or
@@ -162,8 +164,11 @@ export function extractHeadlessAgentArgs(argv: string[]): {
     if (prompt !== undefined) {
       error ??= '--prompt cannot be combined with --acp';
     }
-  } else if ((model === undefined) !== (prompt === undefined)) {
-    error ??= '--model and --prompt must be used together';
+  } else if (prompt !== undefined && model === undefined) {
+    // `--prompt` is a one-shot headless task that needs a model to run.
+    // `--model` alone is allowed: in interactive `--agent` mode it pre-answers
+    // the model picker (server.ts rejects it outside an agent start mode).
+    error ??= '--prompt requires --model';
   }
   if (engine === 'freehand' && endpoint !== undefined && endpoint !== 'openai-completions') {
     error ??= `--endpoint "${endpoint}" is not supported with --agent-engine freehand (FreeHand only supports openai-completions)`;
@@ -176,8 +181,13 @@ export function extractHeadlessAgentArgs(argv: string[]): {
     engine?: AgentEngineKind;
     endpoint?: AgentEndpointApi;
   } = { rest };
-  if (acpMode && model !== undefined) result.defaultModel = model;
-  if (!acpMode && model !== undefined && prompt !== undefined) result.options = { model, prompt };
+  if (!acpMode && model !== undefined && prompt !== undefined) {
+    result.options = { model, prompt };
+  } else if (model !== undefined) {
+    // --acp (always), and interactive --agent with --model but no --prompt
+    // (server.ts passes this on as the session's preselected model).
+    result.defaultModel = model;
+  }
   if (engine !== undefined) result.engine = engine;
   if (endpoint !== undefined) result.endpoint = endpoint;
   return result;

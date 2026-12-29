@@ -1423,12 +1423,17 @@ describe('startAgentSession startup validation', () => {
       terminalInput!('\r');
 
       let confirmedSkills = false;
+      let confirmedEndpoint = false;
       let sawModelPicker = false;
       for (let attempt = 0; attempt < 400; attempt += 1) {
         const rendered = terminalOutput.join('');
         if (!confirmedSkills && rendered.includes('Select skills to load')) {
           terminalInput!('\r');
           confirmedSkills = true;
+        }
+        if (!confirmedEndpoint && rendered.includes('Select endpoint schema')) {
+          terminalInput!('\r'); // accept default schema
+          confirmedEndpoint = true;
         }
         if (rendered.includes('Select a model')) {
           sawModelPicker = true;
@@ -1440,6 +1445,7 @@ describe('startAgentSession startup validation', () => {
       await session;
       const elapsedMs = Date.now() - startedAt;
 
+      assert.equal(confirmedEndpoint, true, 'endpoint schema picker must render before the model picker');
       assert.equal(sawModelPicker, true, 'model picker must render without waiting for skills probe');
       assert.ok(elapsedMs < 4000, `expected model picker + cancel not to wait on 10s probe, took ${elapsedMs}ms`);
       assert.equal(terminalStarts, terminalStops);
@@ -1453,6 +1459,144 @@ describe('startAgentSession startup validation', () => {
       else process.env.PATH = originalPath;
       if (originalTraj === undefined) delete process.env.TRAJ;
       else process.env.TRAJ = originalTraj;
+    }
+  });
+
+  it('skips the model picker and verifies the preselected --model in interactive mode', { timeout: 5000 }, async () => {
+    const { createServer } = await import('node:http');
+    const { chmodSync } = await import('node:fs');
+    const { ProcessTerminal } = await import('@earendil-works/pi-tui');
+    const originalLog = console.log;
+    const originalError = console.error;
+    const originalTerminalStart = ProcessTerminal.prototype.start;
+    const originalTerminalStop = ProcessTerminal.prototype.stop;
+    const originalTerminalWrite = ProcessTerminal.prototype.write;
+    const originalPath = process.env.PATH;
+    const originalTraj = process.env.TRAJ;
+    const terminalOutput: string[] = [];
+    const requests: Array<{ path: string; body: any }> = [];
+    let terminalInput: ((data: string) => void) | undefined;
+    let terminalStarts = 0;
+    let terminalStops = 0;
+
+    const mockBin = join(workDir, 'mock-bin-preselect');
+    mkdirSync(mockBin);
+    const npxPath = join(mockBin, process.platform === 'win32' ? 'npx.cmd' : 'npx');
+    writeFileSync(npxPath, process.platform === 'win32' ? '@echo off\r\nexit /b 1\r\n' : '#!/bin/sh\nexit 1\n');
+    chmodSync(npxPath, 0o755);
+    process.env.PATH = `${mockBin}${process.platform === 'win32' ? ';' : ':'}${originalPath ?? ''}`;
+    process.env.TRAJ = '0';
+
+    const upstream = createServer((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        requests.push({ path: req.url ?? '', body: JSON.parse(body) });
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end([
+          'event: message_start',
+          'data: {"type":"message_start","message":{"id":"msg_preselect","type":"message","role":"assistant","model":"sample","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}}',
+          '',
+          'event: content_block_start',
+          'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+          '',
+          'event: content_block_delta',
+          'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}',
+          '',
+          'event: content_block_stop',
+          'data: {"type":"content_block_stop","index":0}',
+          '',
+          'event: message_delta',
+          'data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}',
+          '',
+          'event: message_stop',
+          'data: {"type":"message_stop"}',
+          '',
+        ].join('\n'));
+      });
+    });
+    await new Promise<void>((resolveListen) => upstream.listen(0, '127.0.0.1', resolveListen));
+    const address = upstream.address();
+    assert.ok(address && typeof address === 'object');
+
+    console.log = () => {};
+    console.error = () => {};
+    ProcessTerminal.prototype.start = function (onInput) {
+      terminalStarts += 1;
+      terminalInput = onInput;
+    };
+    ProcessTerminal.prototype.stop = function () {
+      terminalStops += 1;
+    };
+    ProcessTerminal.prototype.write = function (data) {
+      terminalOutput.push(data);
+    };
+
+    try {
+      const { startAgentSession } = await import('../../src/agent-session.js');
+      const session = startAgentSession({
+        env: {},
+        port: address.port,
+        defaultModel: 'sample',
+        loadConfig: async () => ({
+          models: {
+            default: {
+              base_url: `http://127.0.0.1:${address.port}`,
+              upstream_mode: 'anthropic-messages',
+              api_key: 'test-key',
+              sample: { target: 'sample-upstream' },
+            },
+          },
+        }),
+      });
+
+      for (let attempt = 0; attempt < 200 && !terminalOutput.join('').includes('Working directory'); attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      terminalInput!('\x15');
+      terminalInput!(workDir);
+      terminalInput!('\r');
+
+      let confirmedSkills = false;
+      let confirmedEndpoint = false;
+      for (let attempt = 0; attempt < 600; attempt += 1) {
+        const rendered = terminalOutput.join('');
+        if (!confirmedSkills && rendered.includes('Select skills to load')) {
+          terminalInput!('\r');
+          confirmedSkills = true;
+        }
+        if (!confirmedEndpoint && rendered.includes('Select endpoint schema')) {
+          terminalInput!('\r'); // accept default schema
+          confirmedEndpoint = true;
+        }
+        if (rendered.includes('Set task budget')) break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      // Cancel at the budget prompt to end the session.
+      terminalInput!('\x1b');
+      await session;
+
+      assert.equal(terminalOutput.join('').includes('Select a model'), false, 'preselected --model must skip the interactive model picker');
+      assert.equal(confirmedEndpoint, true, 'schema picker still shows when --endpoint is not given');
+      assert.equal(requests.length, 1, 'verification must reach the upstream exactly once before the task');
+      assert.equal(new URL(requests[0].path, 'http://loopback').pathname, '/v1/messages');
+      assert.equal(requests[0].body.model, 'sample', 'verification must use the preselected model');
+      assert.equal(terminalStarts, terminalStops, 'every prompt screen must be stopped');
+    } finally {
+      ProcessTerminal.prototype.start = originalTerminalStart;
+      ProcessTerminal.prototype.stop = originalTerminalStop;
+      ProcessTerminal.prototype.write = originalTerminalWrite;
+      console.log = originalLog;
+      console.error = originalError;
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+      if (originalTraj === undefined) delete process.env.TRAJ;
+      else process.env.TRAJ = originalTraj;
+      await new Promise<void>((resolveClose, rejectClose) => {
+        upstream.close((error) => error ? rejectClose(error) : resolveClose());
+        upstream.closeAllConnections();
+      });
     }
   });
 });

@@ -292,6 +292,13 @@ function main(): void {
 
   const interactiveStdoutMode = env.AGENT === 'true' || env.AGENT === '1' || process.env.TUI === 'true' || process.env.TUI === '1';
   const agentStartupMode = acpEnabled || Boolean(headlessAgentOptions) || env.AGENT === 'true' || env.AGENT === '1';
+  // `--model` without `--prompt` is a preselected model for the interactive
+  // `--agent` TUI (and the default model for `--acp`). Outside an agent start
+  // mode it has no effect, so reject it loudly rather than ignore it.
+  if (headlessArgs.defaultModel !== undefined && !agentStartupMode) {
+    console.error('[FATAL] --model without --prompt can only be used with --agent (or --acp).');
+    process.exit(2);
+  }
   if (headlessAgentOptions && (rpcEnabled || acpEnabled || process.env.TUI === 'true' || process.env.TUI === '1')) {
     console.error('[FATAL] --model/--prompt cannot be combined with --rpc, --acp, or --tui.');
     process.exit(2);
@@ -414,7 +421,8 @@ function main(): void {
       if (headlessAgentOptions) {
         console.info(`[INFO] Starting headless agent session (engine: ${resolvedEngine}, model: ${headlessAgentOptions.model}${endpointDetail})`);
       } else {
-        console.info(`[INFO] Starting agent TUI session (engine: ${resolvedEngine}${endpointDetail})`);
+        const defaultModelDetail = headlessArgs.defaultModel ? `, default model: ${headlessArgs.defaultModel}` : '';
+        console.info(`[INFO] Starting agent TUI session (engine: ${resolvedEngine}${defaultModelDetail}${endpointDetail})`);
       }
       // Lazy import: pi-agent-core/pi-tui/pi-ai are devDependencies, not shipped in the production image
       const { startAgentSession } = await import('./agent-session.js');
@@ -427,6 +435,7 @@ function main(): void {
         port,
         engine: headlessArgs.engine,
         endpoint: headlessArgs.endpoint,
+        defaultModel: headlessArgs.defaultModel,
         ...headlessAgentOptions,
       }).catch((err) => {
         headlessAgentFailed = headlessAgentOptions !== undefined;
