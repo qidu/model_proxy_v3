@@ -17,6 +17,7 @@
     "build:native": "npx --yes --package=node@22 node scripts/build-sea.js",
     "start": "node dist/server.js",
     "server": "tsx src/server.ts",
+    "test": "npm run test:unit",
     "test:unit": "node --experimental-global-webcrypto --import tsx --import ./tests/setup/silent-logs.ts --test tests/unit/**/*.test.ts",
     "benchmark:routing": "tsx tests/perf/semantic-routing-ab.ts",
     "prepublishOnly": "npm run build && npm run test:unit"

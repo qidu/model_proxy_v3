@@ -23,7 +23,7 @@ import {
   TokenCountingOptions,
   getTiktokenTokenizer,
 } from '../utils/token-counting.js';
-import { addForwardedHeaders } from '../utils/routing.js';
+import { addForwardedHeaders, pickUpstreamAccelHeaders } from '../utils/routing.js';
 import { validateBetaFeatures, hasBetaFeature } from '../utils/beta-features.js';
 import { createUpstreamAbortSignal, getUpstreamBodyTimeoutMs } from '../utils/fetch-timeout.js';
 import type { ModelRouteConfig } from '../utils/config-loader.js';
@@ -263,10 +263,11 @@ async function handleApiBasedTokenCounting(
     input_tokens: inputTokens,
   };
 
-  // Return response with Claude headers
+  // Return response with Claude headers (preserving upstream X-Accel-* headers)
   return new Response(JSON.stringify(claudeResponse), {
     status: 200,
     headers: {
+      ...pickUpstreamAccelHeaders(response),
       'Content-Type': 'application/json',
       'x-request-id': requestId,
       'x-token-counting': 'api',

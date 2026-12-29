@@ -21,6 +21,29 @@ Welcome to Model Proxy v3! This section covers the basics to get you up and runn
 3. **Run**: `npm run server` — starts on http://localhost:8788
 4. **Test**: Send a request to `/v1/messages` with your API key
 
+## Nginx Config Advice (Request / Response Buffering)
+
+Model Proxy v3 automatically sets `X-Accel-Buffering: no` on `text/event-stream` responses (and flushes SSE headers immediately) so Nginx / APISIX / OpenResty do not buffer streaming chunks by default. If your gateway overrides `X-Accel-Buffering` or you also want to disable TCP coalescing, configure Nginx as follows:
+
+```nginx
+http {
+    # Send small packets immediately without waiting (disables Nagle's algorithm)
+    tcp_nodelay on;
+
+    # Optional: disable packet coalescing for headers/files if you want zero delay
+    tcp_nopush off;
+
+    # ... your server blocks ...
+}
+
+location / {
+    proxy_pass http://127.0.0.1:8788;
+    proxy_buffering off;
+}
+```
+
+For full Nginx reverse-proxy auth examples, see [Nginx Configuration](../reference/nginx_conf/).
+
 ## Next Steps
 
 - [Model Routing & Aliases](../reference/routing-and-aliases.md) — Full routing reference

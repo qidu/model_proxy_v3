@@ -101,7 +101,7 @@ function captureUpstreamErrorHeaders(response: Response): Record<string, string>
   const headers: Record<string, string> = {};
   response.headers.forEach((value, key) => {
     const k = key.toLowerCase();
-    if (k === 'content-type' || k === 'retry-after' || k === 'x-should-retry' || k.startsWith('anthropic-ratelimit-')) {
+    if (k === 'content-type' || k === 'retry-after' || k === 'x-should-retry' || k.startsWith('anthropic-ratelimit-') || k.startsWith('x-accel-')) {
       headers[k] = value;
     }
   });

@@ -191,6 +191,10 @@ export function createNodeRequestHandler(
         // response without consuming the body via .text(), which avoids the
         // "headers already sent" error when the stream body was already locked.
         res.writeHead(response.status, nodeResponseHeaders(response));
+        // Flush headers immediately (including `X-Accel-Buffering: no`) so
+        // reverse proxies (Nginx / APISIX) and clients receive stream headers
+        // without waiting for the first SSE chunk.
+        res.flushHeaders();
         // Plan §5.7: `pipeline()` is what makes the upstream feel the client's
         // pace. Writing into a PassThrough and ignoring the false it returns on a
         // full buffer let a slow client pull the whole remaining response into

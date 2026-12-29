@@ -5,7 +5,7 @@ import { convertOpenAIToGeminiGenerateContent, convertOpenAIToGeminiInteractions
 import { createLogger, logPipelineStage, logPipelineHeaders } from '../utils/logger.js';
 import { isSdkUrl, handleSdkOpenAIRequest } from '../utils/sdk-handler.js';
 import type { Env, Logger } from '../types/shared.js';
-import { addForwardedHeaders } from '../utils/routing.js';
+import { addForwardedHeaders, pickUpstreamAccelHeaders } from '../utils/routing.js';
 import { resolveIncomingAuthorization, normalizeOpenAIAuthHeaders, ensureStructuredOutputsBetaHeader, ensureMcpClientBetaHeader } from '../utils/auth-headers.js';
 import { runHook, applyAfterUpstream, type HookContext } from '../utils/request-transform.js';
 import type { ModelRouteConfig } from '../utils/config-loader.js';
@@ -1254,6 +1254,7 @@ async function handleOpenAIStreamingResponse(
     })();
 
     const openaiStreamOutHeaders = {
+        ...pickUpstreamAccelHeaders(response),
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
         'Connection': 'keep-alive',
@@ -1291,7 +1292,7 @@ async function handleOpenAINonStreamingResponse(
         clearGeminiToolSchemas(requestId);
         logPipelineStage(logger, requestId, 'outbound', ':generateContent', geminiResponse);
 
-        const genContentOutHeaders = { 'Content-Type': 'application/json', 'x-request-id': requestId };
+        const genContentOutHeaders = { ...pickUpstreamAccelHeaders(response), 'Content-Type': 'application/json', 'x-request-id': requestId };
         logPipelineHeaders(logger, requestId, 'outbound', ':generateContent', genContentOutHeaders);
         return new Response(JSON.stringify(geminiResponse), { headers: genContentOutHeaders });
     } else if (isInteractionsRequest) {
@@ -1303,7 +1304,7 @@ async function handleOpenAINonStreamingResponse(
         );
         logPipelineStage(logger, requestId, 'outbound', '/v1/interactions', interactionResponse);
 
-        const interactionsOutHeaders = { 'Content-Type': 'application/json', 'x-request-id': requestId };
+        const interactionsOutHeaders = { ...pickUpstreamAccelHeaders(response), 'Content-Type': 'application/json', 'x-request-id': requestId };
         logPipelineHeaders(logger, requestId, 'outbound', '/v1/interactions', interactionsOutHeaders);
         return new Response(JSON.stringify(interactionResponse), { headers: interactionsOutHeaders });
     }
@@ -1312,7 +1313,7 @@ async function handleOpenAINonStreamingResponse(
     const claudeResponse = convertOpenAIToClaudeResponse(openaiResponse as any, modelId, requestId);
     logPipelineStage(logger, requestId, 'outbound', '/v1/messages', claudeResponse);
 
-    const claudeOutHeaders = { 'Content-Type': 'application/json' };
+    const claudeOutHeaders = { ...pickUpstreamAccelHeaders(response), 'Content-Type': 'application/json' };
     logPipelineHeaders(logger, requestId, 'outbound', '/v1/messages', claudeOutHeaders);
     return new Response(JSON.stringify(claudeResponse), { headers: claudeOutHeaders });
 }

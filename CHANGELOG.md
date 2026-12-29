@@ -5,6 +5,10 @@ Historical changes to `model_proxy_v3`. For current usage documentation, see
 
 ## Latest Changes
 
+### fix(streaming): preserve upstream `X-Accel-*`, emit `X-Accel-Buffering: no`, and flush SSE headers immediately
+
+All `text/event-stream` responses exiting `src/index.ts` (native pass-through, protocol-converted streams, and `/passthrough/*`) now include `X-Accel-Buffering: no` unless an explicit value was already set by an upstream or `response_egress` transform, preventing Nginx / APISIX / OpenResty reverse proxies from buffering SSE chunks. Upstream `X-Accel-*` control headers from `openai-completions` upstreams are now preserved across all client endpoints (`/v1/messages`, `/v1/responses`, `/v1/responses/input_tokens`, `/v1/responses/compact`, `/v1/chat/completions`, `/v1/interactions`, `:generateContent`/`:streamGenerateContent`, `/v1/embeddings`, `/v1/messages/count_tokens`, `/passthrough/*`, and 4xx/5xx error responses) via `pickUpstreamAccelHeaders` (`src/utils/routing.ts`) and `captureUpstreamErrorHeaders` (`src/utils/errors.ts`). The Node HTTP server (`src/server.ts`) also calls `res.flushHeaders()` immediately after `res.writeHead()` on streaming responses so stream headers reach gateways and clients before the first chunk arrives.
+
 ### feat(agent): add ACP v1 server mode (`--acp`) over stdio
 
 Adds an Agent Client Protocol (ACP v1) agent server (`src/acp-server.ts`) built on `@agentclientprotocol/sdk` and exposed via the new `--acp` startup mode flag (mutually exclusive with `--rpc`, `--tui`, `--agent`, and `--prompt`, supporting optional `--model` and `--agent-engine pi|freehand`). The server speaks newline-delimited JSON-RPC over stdin/stdout alongside the loopback proxy HTTP server, supports `initialize`, `session/options`, `session/new`, `session/set_config_option` (`model` and `engine`), `session/list`, `session/close`, `session/prompt`, and `session/cancel`, streams `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, and `tool_call_update` notifications from Pi and FreeHand sessions, and shuts down cleanly on stdin EOF.

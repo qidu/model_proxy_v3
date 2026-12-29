@@ -10,7 +10,7 @@ import { Env } from '../types/shared.js';
 import { Logger, createLogger, logPipelineStage, logPipelineHeaders, observeStream } from '../utils/logger.js';
 import { OpenAIRequest, OpenAIResponse } from '../types/openai.js';
 import { handleResponsesApiError, createResponsesErrorResponse, ResponsesApiError } from '../utils/errors.js';
-import { addForwardedHeaders } from '../utils/routing.js';
+import { addForwardedHeaders, pickUpstreamAccelHeaders } from '../utils/routing.js';
 import { normalizeOpenAIAuthHeaders, ensureStructuredOutputsBetaHeader, ensureMcpClientBetaHeader, repackBearerCredential } from '../utils/auth-headers.js';
 import { runHook, applyAfterUpstream, type HookContext } from '../utils/request-transform.js';
 import type { ModelRouteConfig } from '../utils/config-loader.js';
@@ -1252,7 +1252,7 @@ async function handleAsCompletions(
     logger.debug(requestId, `[conversation] saved responseId=${responsesResponse.id} (${mergedInput.length} input + ${responsesResponse.output.length} output items)`);
   }
 
-  const outHeaders = { 'Content-Type': 'application/json', 'x-request-id': requestId };
+  const outHeaders = { ...pickUpstreamAccelHeaders(response), 'Content-Type': 'application/json', 'x-request-id': requestId };
   logPipelineHeaders(logger, requestId, 'outbound', '/v1/responses', outHeaders);
   return new Response(JSON.stringify(responsesResponse), { status: 200, headers: outHeaders });
 }
@@ -1845,6 +1845,7 @@ function streamCompletionsAsResponses(
   pump();
 
   const streamOutHeaders = {
+    ...pickUpstreamAccelHeaders(upstreamResponse),
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
     'Connection': 'keep-alive',
@@ -1928,7 +1929,7 @@ export async function handleResponsesInputTokensRequest(
     );
     const inputTokens = completionsResponse.usage?.prompt_tokens ?? 0;
 
-    const outHeaders = { 'Content-Type': 'application/json', 'x-request-id': requestId };
+    const outHeaders = { ...pickUpstreamAccelHeaders(response), 'Content-Type': 'application/json', 'x-request-id': requestId };
     logPipelineHeaders(activeLogger, requestId, 'outbound', '/v1/responses/input_tokens', outHeaders);
     return new Response(JSON.stringify({ object: 'response.input_tokens', input_tokens: inputTokens }), { status: 200, headers: outHeaders });
   }
@@ -2083,7 +2084,7 @@ export async function handleResponsesCompactRequest(
     );
     const compactedResponse = convertCompletionsToCompactedResponse(completionsResponse, model, namespaceMap);
 
-    const outHeaders = { 'Content-Type': 'application/json', 'x-request-id': requestId };
+    const outHeaders = { ...pickUpstreamAccelHeaders(compactCompletionsResponse), 'Content-Type': 'application/json', 'x-request-id': requestId };
     logPipelineHeaders(activeLogger, requestId, 'outbound', '/v1/responses/compact', outHeaders);
     return new Response(JSON.stringify(compactedResponse), { status: 200, headers: outHeaders });
   }

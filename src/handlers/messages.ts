@@ -21,7 +21,7 @@ import { handleTargetApiError } from '../utils/errors.js';
 import { isClaude5Target, normalizeClaude5Thinking, normalizeOpenAIToClaudeThinking } from '../utils/thinking.js';
 import { validateBetaFeatures, hasBetaFeature } from '../utils/beta-features.js';
 import { isSdkUrl, handleSdkOpenAIRequest, handleSdkAnthropicRequest } from '../utils/sdk-handler.js';
-import { addForwardedHeaders } from '../utils/routing.js';
+import { addForwardedHeaders, pickUpstreamAccelHeaders } from '../utils/routing.js';
 import { normalizeOpenAIAuthHeaders } from '../utils/auth-headers.js';
 import { runHook, applyAfterUpstream, type HookContext } from '../utils/request-transform.js';
 import type { ModelRouteConfig } from '../utils/config-loader.js';
@@ -874,8 +874,12 @@ async function handleNonStreamingResponse(
     );
     logPipelineStage(logger, requestId, 'outbound', '/v1/messages', claudeResponse);
 
-    // Return response with Claude headers
-    const nonStreamOutHeaders = { 'Content-Type': 'application/json', 'x-request-id': requestId };
+    // Return response with Claude headers (preserving upstream X-Accel-* headers)
+    const nonStreamOutHeaders = {
+      ...pickUpstreamAccelHeaders(response),
+      'Content-Type': 'application/json',
+      'x-request-id': requestId,
+    };
     logPipelineHeaders(logger, requestId, 'outbound', '/v1/messages', nonStreamOutHeaders);
     return new Response(JSON.stringify(claudeResponse), {
       status: 200,
@@ -920,8 +924,9 @@ async function handleStreamingResponse(
       .pipeThrough(new TransformStream(transformer))
       .pipeThrough(observeStream(logger, requestId, 'outbound', '/v1/messages (SSE)', 'sse-lines'));
 
-    // Return streaming response with proper headers
+    // Return streaming response with proper headers (preserving upstream X-Accel-* headers)
     const streamOutHeaders = {
+      ...pickUpstreamAccelHeaders(response),
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
       'Connection': 'keep-alive',

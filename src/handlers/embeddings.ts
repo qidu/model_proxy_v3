@@ -11,7 +11,7 @@
 
 import type { Env, Logger } from '../types/shared.js';
 import { createOpenAIErrorResponse, createOpenAIUpstreamErrorResponse } from '../utils/errors.js';
-import { addForwardedHeaders } from '../utils/routing.js';
+import { addForwardedHeaders, pickUpstreamAccelHeaders } from '../utils/routing.js';
 import { createUpstreamAbortSignal, getUpstreamBodyTimeoutMs } from '../utils/fetch-timeout.js';
 import { receiveJsonResponse, withResponseText } from '../utils/spool-response.js';
 
@@ -171,6 +171,7 @@ export async function handleEmbeddingsRequest(
   return new Response(JSON.stringify(responseData), {
     status: 200,
     headers: {
+      ...(!isOllamaEmbed ? pickUpstreamAccelHeaders(upstreamResponse) : {}),
       'Content-Type': 'application/json',
       'x-request-id': requestId,
     },

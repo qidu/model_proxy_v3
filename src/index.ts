@@ -3367,6 +3367,19 @@ export default {
     if (trajectoryRequest) {
       finalResponse = recordTrajectoryResponse(finalResponse, trajectoryRequest, logger);
     }
+    // Prevent reverse proxies (Nginx / APISIX / OpenResty) from buffering SSE
+    // streams when a converter or upstream omits `X-Accel-Buffering`. Preserves
+    // any explicit value already set by an upstream or `response_egress` hook.
+    const finalContentType = finalResponse.headers.get('content-type') || '';
+    if (finalContentType.includes('text/event-stream') && !finalResponse.headers.has('x-accel-buffering')) {
+      const headers = new Headers(finalResponse.headers);
+      headers.set('X-Accel-Buffering', 'no');
+      finalResponse = new Response(finalResponse.body, {
+        status: finalResponse.status,
+        statusText: finalResponse.statusText,
+        headers,
+      });
+    }
     // Defer the in-flight decrement until the response body has finished
     // streaming to the client. server.ts consumes this release when it's done
     // piping the body (or immediately for non-streaming/error responses). If the

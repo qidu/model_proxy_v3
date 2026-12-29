@@ -185,6 +185,54 @@ describe('createNodeRequestHandler', () => {
     assert.equal(getActiveRequestCount(), initialActiveRequests);
   });
 
+  it('flushes SSE response headers immediately before the first chunk arrives', { timeout: 5000 }, async () => {
+    let sendFirstChunk!: () => void;
+    const chunkGate = new Promise<void>((resolve) => { sendFirstChunk = resolve; });
+
+    await withServer(async () => {
+      const body = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          await chunkGate;
+          controller.enqueue(new TextEncoder().encode('data: delayed\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(body, {
+        headers: {
+          'Content-Type': 'text/event-stream',
+          'X-Accel-Buffering': 'no',
+        },
+      });
+    }, async (baseUrl) => {
+      const { statusCode, headers, bodyText } = await new Promise<{
+        statusCode: number | undefined;
+        headers: IncomingMessage['headers'];
+        bodyText: string;
+      }>((resolve, reject) => {
+        const req = httpRequest(`${baseUrl}/v1/stream`, (incoming) => {
+          // Headers must arrive while chunkGate is still unresolved.
+          sendFirstChunk();
+          let bodyText = '';
+          incoming.setEncoding('utf8');
+          incoming.on('data', (chunk) => { bodyText += chunk; });
+          incoming.on('end', () => resolve({
+            statusCode: incoming.statusCode,
+            headers: incoming.headers,
+            bodyText,
+          }));
+          incoming.on('error', reject);
+        });
+        req.on('error', reject);
+        req.end();
+      });
+
+      assert.equal(statusCode, 200);
+      assert.equal(headers['content-type'], 'text/event-stream');
+      assert.equal(headers['x-accel-buffering'], 'no');
+      assert.equal(bodyText, 'data: delayed\n\n');
+    });
+  });
+
   it('streams a keep-alive-wrapped SSE body to a reader that pauses mid-response', { timeout: 15000 }, async () => {
     await withServer(async () => {
       // The shape `src/index.ts` hands to the server: a pull-driven keep-alive

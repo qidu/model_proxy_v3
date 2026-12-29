@@ -619,4 +619,21 @@ export function sanitizeUpstreamResponseHeaders(response: Response): Headers {
   return headers;
 }
 
+/**
+ * Extract Nginx/APISIX/OpenResty `x-accel-*` control headers (e.g.
+ * `x-accel-buffering`, `x-accel-limit-rate`, `x-accel-expires`,
+ * `x-accel-charset`, `x-accel-redirect`) from an upstream response so
+ * converting handlers can preserve them on the outbound response.
+ */
+export function pickUpstreamAccelHeaders(response: Response): Record<string, string> {
+  const accel: Record<string, string> = {};
+  response.headers.forEach((value, key) => {
+    const lower = key.toLowerCase();
+    if (lower.startsWith('x-accel-')) {
+      accel[lower] = value;
+    }
+  });
+  return accel;
+}
+
 

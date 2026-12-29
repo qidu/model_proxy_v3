@@ -719,6 +719,16 @@ docker run --network host -p 8788:8788 -v $(pwd)/proxy_config.toml:/app/proxy_co
 For higher throughput, run several containers behind an nginx reverse proxy that load-balances across them.
 Refer to docs/reference/nginx_conf/ for nginx configuration examples.
 
+> **Warning — Reverse proxy / gateway SSE buffering (Nginx, APISIX, OpenResty):**
+> By default, Nginx-based gateways (including APISIX and OpenResty) buffer upstream
+> responses, which stalls SSE streaming chunks until the buffer fills or the stream
+> closes. Model Proxy v3 automatically sends `X-Accel-Buffering: no` on all
+> `text/event-stream` responses and flushes SSE headers immediately, so gateways
+> that honor `X-Accel-Buffering` will stream without buffering. If your gateway
+> ignores or overrides `X-Accel-Buffering` (or enables TCP coalescing), explicitly
+> set `proxy_buffering off;`, `tcp_nodelay on;`, and `tcp_nopush off;` — see
+> [`docs/getting-started/index.md`](./docs/getting-started/index.md#nginx-config-advice-request--response-buffering).
+
 ### npm
 
 The published package ships only the compiled output — `dist/` plus `package.json`,
